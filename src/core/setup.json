@@ -1,0 +1,30 @@
+{
+  "mixed-port": 7890,
+  "bind-address": "127.0.0.1",
+  "allow-lan": false,
+  "external-controller": "127.0.0.1:9090",
+  "mode": "rule",
+  "log-level": "warning",
+  "ipv6": false,
+  "find-process-mode": "off",
+  "profile": {"store-selected": true},
+  "listeners": [
+    {"name": "lan-tproxy", "type": "tproxy", "listen": "127.0.0.1", "port": "7893", "udp": true}
+  ],
+  "dns": {
+    "enable": true,
+    "listen": "127.0.0.1:1054",
+    "ipv6": false,
+    "enhanced-mode": "redir-host",
+    "default-nameserver": ["223.5.5.5", "119.29.29.29"],
+    "proxy-server-nameserver": ["223.5.5.5", "119.29.29.29"],
+    "nameserver": ["https://1.1.1.1/dns-query#PROXY"]
+  },
+  "proxy-providers": {
+    "primary": {"type": "http", "path": "./providers/primary.yaml", "interval": 86400}
+  },
+  "proxy-groups": [
+    {"name": "PROXY", "type": "url-test", "use": ["primary"], "url": "https://www.gstatic.com/generate_204", "interval": 1800, "tolerance": 100}
+  ],
+  "rules": ["MATCH,PROXY"]
+}

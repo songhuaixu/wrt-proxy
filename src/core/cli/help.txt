@@ -1,0 +1,105 @@
+wrt-proxy · 路由器分流教程
+
+用法  wrt-proxy [命令 [参数]]
+      wrt-proxy -h 或 wrt-proxy --help 显示本教程
+      交互终端中直接运行 wrt-proxy 打开面板，非交互调用显示 status
+
+快速上手
+  首次使用先运行 wrt-proxy setup，按提示初始化分流配置。
+  wrt-proxy setup --check 检查初始化状态。
+  wrt-proxy status 查看运行状态。
+  准备启用分流时，先运行 wrt-proxy check，检查通过后再运行 wrt-proxy start。
+  启用后可用 wrt-proxy nodes 查看节点。要停止分流，运行 wrt-proxy stop。
+
+分流与排查
+  setup         准备缺少的 Mihomo ARMv7 内核、国内 IPv4 规则和配置。
+                首次创建配置时隐藏输入订阅 URL，保留已配置的文件。
+  setup --offline <目录>  使用目录中预先下载的依赖。
+  status        查看分流、Mihomo 进程、可用内存和内网 VPN 状态。
+  check         检查 LAN 与 WAN 是否各有 IPv4 地址，并使用独立、互不重叠的网段。
+  diagnose      查看路由和 DNS 设置，并从路由器发起网络、DNS 和 HTTPS 探测。
+  render-check  仅检查生成的 nftables 防火墙规则语法。
+  start         启动 Mihomo 并验证代理连通性，随后启用 IPv4 分流和代理 DNS。
+                LAN 内网和国内 IPv4 地址直连，其他公网 IPv4 TCP/UDP 流量默认走代理。
+                分流启用期间，LAN 到 WAN 的 IPv6 转发会被拦截。
+  stop          停止 Mihomo、移除分流规则，并尝试恢复启用分流前的 DNS 上游。
+
+订阅管理
+  subscription             查看订阅源和代理组的名称与类型。
+  subscription url         显示当前配置中的完整订阅 URL，包含地址中的查询参数。
+  subscription list        显示订阅、更新时间、流量、到期时间和当前节点。
+  subscription list --names  仅显示订阅名称，(active) 表示当前使用的订阅。
+  subscription add <名称>  新增备用订阅。按提示粘贴 HTTP(S) URL，终端会隐藏输入。
+  subscription use <名称>  切换到已保存的订阅，并把切换前的订阅留在列表中。
+  subscription rename <新名称>  更改当前订阅档案名称，保持当前链接和连接。
+  subscription set         更换当前订阅的 HTTP(S) URL。按提示粘贴，终端会隐藏输入。
+  subscription update      刷新当前订阅的节点和分组，需要 Mihomo 已在运行。
+  subscription sync-groups  从本地订阅缓存同步分组，需要分流正在运行。
+  subscription update <当前订阅> --user-agent <标识>  设置该档案的请求标识并刷新，失败则恢复。
+  <名称> 填 1–32 个英文字母、数字、下划线或连字符，以英文字母或数字开头。
+  例如先运行 wrt-proxy subscription add backup，再运行 wrt-proxy subscription use backup。
+  Mihomo 运行时，set、use 和 update 可能重启代理并短暂影响连接。
+  Mihomo 停止时，set 只保存新地址，下次启动可能先载入旧节点缓存。
+
+节点选择（需要 Mihomo 运行）
+  nodes                        列出当前订阅的节点、健康状态和最近一次检查的延迟。
+  nodes score                  查询全部节点的出口 IP，按 IPinfo.CV 公开快照评分排序。
+  nodes score --json           输出评分、失败原因和测量时间。
+  nodes score --retry          从标准输入读取上次 JSON，仅补查未取得分数的节点。
+  nodes select <完整节点名称>  把 PROXY 组固定到指定节点。
+  nodes auto                   取消固定选择，让 PROXY 组恢复自动选节点。
+  把 <完整节点名称> 换成实际节点名。有空格时加引号，例如 wrt-proxy nodes select '香港 01'。
+
+开机自启
+  autostart enable   设置开机后自动启动分流。要立即启用分流，运行 wrt-proxy start。
+  autostart disable  取消开机自动启动分流。要立即停止分流，运行 wrt-proxy stop。
+  autostart status   查看分流的开机自启设置。
+
+企业微信告警与查询
+  wecom configure    隐藏输入群 Webhook，或从标准输入导入智能机器人及群授权的 JSON。
+  wecom enable       启动企微服务并设置开机自启。
+  wecom disable      停止企微服务并取消开机自启。
+  wecom status       查看企微服务的模式和运行状态。
+  wecom doctor       检查企微依赖、群授权和本次开机的投递结果。
+  wecom test         通过已配置的群 Webhook 发送一条测试消息。
+  wecom test card    通过在线的智能机器人发送一张带按钮的测试告警卡。
+  wecom bind         查看群绑定命令。
+  wecom alerts       查看告警方式。支持 text、cards、cards-with-webhook 和 cards-both。
+  wecom actions      列出机器人动作的 ID、说明、当前值和默认值。
+  wecom actions set <动作 ID> off|admin|members
+                     关闭动作，或只让管理员使用，或让群授权成员也能使用。服务运行中会重新加载。
+  wecom name [<名称>]  查看或设置告警前缀和卡片标题里的设备名，默认“路由器”，最多 16 个字符。
+
+设备流量统计（随 Mihomo 启停）
+  usage show [--days N]  按设备显示近 N 天（1–8，默认 1，即今天）经订阅节点的流量，输出 JSON。
+                         未采到（含直连）是 Mihomo 总流量中没能归到具体连接的部分。
+  usage run              常驻采样，每 5 秒读取一次 Mihomo 连接。由 mihomo-lite 服务启动，无需手动运行。
+
+内存与监控
+  memory          查看 Mihomo 当前常驻内存、常驻内存峰值和路由器可用内存，单位为 KiB。
+  memory-log      采样一次，并把结果追加到内存日志。
+  monitor start   安排每 5 分钟采样一次，Mihomo 运行时写入内存日志。
+  monitor stop    取消定时采样。
+  monitor status  查看是否已安排定时采样。
+  monitor log     按时间顺序查看已保存的采样记录。
+
+内网 VPN
+  vpn connect     手动发起内网 VPN 连接。
+                  如需二次验证，完成后再用 wrt-proxy status 查看连接结果。
+  vpn disconnect  断开内网 VPN。
+
+内网 VPN SOCKS 入口
+  vpn socks enable   开启只放行直连域名规则的 SOCKS 入口（端口 7895，带用户名和密码），
+                     供外面的 Clash 类客户端经路由器上的内网 VPN 访问这些域名。
+                     还需在 LuCI 放行 wan 到本机的 TCP 7895。
+  vpn socks disable  关闭入口。
+  vpn socks status   查看入口是否开启，不显示密码。
+  vpn socks show     显示可粘贴进 Clash 类客户端的配置片段，含密码。
+  vpn socks configure  入口开启后，从标准输入读取一个 JSON 对象，替换片段设置，密码不变：
+                     username    入口用户名，1–32 位英文字母或数字，默认 vpn
+                     proxy_name  片段里本入口的代理名，默认 router-vpn
+                     group_name  fallback 分组名，默认内网 VPN
+                     vpn_node    客户端里能直连内网 VPN 网络的现有节点名
+                     health_url  只有经内网 VPN 才能访问的 http(s) 地址，用于分组健康检查
+                     名称不能含逗号。vpn_node 和 health_url 都配置后才生成分组，
+                     否则规则直接走本入口。未写的字段恢复默认。

@@ -1,0 +1,12 @@
+[target.armv7-unknown-linux-musleabihf]
+# Link with the musl libc that ships with Rust (mallocng). Zig 0.17's libc
+# replaces malloc with SmpAllocator, which keeps freed slots on per-thread
+# lists and never unmaps its 64 KiB slabs, so the WeCom daemon grew whenever
+# a worker thread's result was dropped on the main thread.
+linker = "rust-lld"
+# Thumb-2 is part of ARMv7-A. Keep the existing musl hard-float ABI.
+rustflags = [
+    "-C", "target-feature=+thumb-mode",
+    "-C", "linker-flavor=ld.lld",
+    "-C", "link-self-contained=yes",
+]

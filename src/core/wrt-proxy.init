@@ -1,0 +1,22 @@
+#!/bin/sh /etc/rc.common
+START=99
+STOP=09
+
+start() {
+ # Autostart off keeps this script enabled: split routing may have left DNS
+ # pointed at a Mihomo that nothing starts, and stop restores it.
+ if [ -e /etc/wrt-proxy-autostart-off ]; then
+  /usr/sbin/wrt-proxy stop
+  return 0
+ fi
+ # A DHCP WAN may become ready after the boot service order reaches 99.
+ for n in $(seq 1 12); do
+  /usr/sbin/wrt-proxy start && return 0
+  sleep 5
+ done
+ return 1
+}
+
+stop() {
+ /usr/sbin/wrt-proxy stop
+}

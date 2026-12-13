@@ -1,0 +1,111 @@
+#!/bin/sh
+set -eu
+
+scenario=${WRT_PROXY_MOCK_SCENARIO:-normal}
+case "$scenario" in
+  normal|dns-offline|wan-offline) available_kib=41984; mihomo=true; vpn=true ;;
+  low-memory) available_kib=16384; mihomo=true; vpn=true ;;
+  vpn-offline) available_kib=41984; mihomo=true; vpn=false ;;
+  proxy-offline) available_kib=41984; mihomo=false; vpn=true ;;
+  *) printf '%s\n' '未知的本机模拟场景。' >&2; exit 2 ;;
+esac
+
+vpn_phase=connected
+[ "$vpn" = true ] || vpn_phase=disconnected
+
+catalog_json() {
+    printf '%s\n' '{"snapshot":"demo-groups","groups":[{"label":"PROXY","kind":"Fallback","current":"日本","fixed":"演示节点","can_select":true,"can_auto":true},{"label":"日本","kind":"Selector","current":"东京 Tokyo","fixed":null,"can_select":true,"can_auto":false},{"label":"负载均衡","kind":"LoadBalance","current":null,"fixed":null,"can_select":false,"can_auto":false}]}'
+}
+
+members_json() {
+  case "$1" in
+    0) printf '%s\n' '{"group":{"label":"PROXY","kind":"Fallback","current":"日本","fixed":"演示节点","can_select":true,"can_auto":true},"snapshot":"demo-proxy","members":[{"label":"演示节点","group":false,"can_probe":true},{"label":"日本","group":true},{"label":"DIRECT","group":false}],"current":1,"fixed":0,"exit":{"hops":["PROXY","日本","东京 Tokyo"],"state":"resolved"}}' ;;
+    1) printf '%s\n' '{"group":{"label":"日本","kind":"Selector","current":"东京 Tokyo","fixed":null,"can_select":true,"can_auto":false},"snapshot":"demo-jp","members":[{"label":"东京 Tokyo","group":false,"can_probe":true},{"label":"大阪 Osaka","group":false,"can_probe":true}],"current":0,"fixed":null,"exit":{"hops":["日本","东京 Tokyo"],"state":"resolved"}}' ;;
+    2) printf '%s\n' '{"group":{"label":"负载均衡","kind":"LoadBalance","current":null,"fixed":null,"can_select":false,"can_auto":false},"snapshot":"demo-balance","members":[{"label":"东京 Tokyo","group":false,"can_probe":true},{"label":"大阪 Osaka","group":false,"can_probe":true}],"current":null,"fixed":null,"exit":{"hops":["负载均衡"],"state":"policy"}}' ;;
+    *) return 2 ;;
+  esac
+}
+
+case "$*" in
+  'tui-api v1 version') printf '%s\n' '{"version":1}' ;;
+  'tui-api v1 overview')
+    printf '{"active":true,"mihomo":%s,"available_kib":%s,"vpn":%s,"subscription":"offline-demo"}\n' \
+      "$mihomo" "$available_kib" "$vpn" ;;
+  'tui-api v1 dashboard')
+    printf '{"active":true,"mihomo":%s,"available_kib":%s,"subscription":"offline-demo"}\n' \
+      "$mihomo" "$available_kib" ;;
+  'tui-api v1 route-match'|'tui-api v1 route-watch')
+    IFS= read -r target
+    [ "$mihomo" = true ] || { printf '%s\n' '本机模拟场景中 Mihomo 未运行。' >&2; exit 2; }
+    if [ "$3" = route-watch ]; then sleep 1; fi
+    case "$target" in
+      example.com) printf '%s\n' '{"total":3,"omitted":0,"routes":[{"count":2,"rule":"RuleSet","payload":"demo-sites","chain":["PROXY","日本","东京 Tokyo"],"group_ids":["demo-proxy","demo-jp"],"rule_key":"demo-sites-rule"},{"count":1,"rule":"Match","payload":"","chain":["DIRECT"]}]}' ;;
+      192.0.2.10) printf '%s\n' '{"total":1,"omitted":0,"routes":[{"count":1,"rule":"IPCIDR","payload":"192.0.2.0/24","chain":["DIRECT"]}]}' ;;
+      *) printf '%s\n' '{"total":0,"omitted":0,"routes":[]}' ;;
+    esac ;;
+  'tui-api v1 rule-source demo-sites-rule')
+    printf '%s\n' '{"matches":1,"index":2,"policy":"PROXY","disabled":false}' ;;
+  'tui-api v1 vpn-status') printf '{"phase":"%s"}\n' "$vpn_phase" ;;
+  'tui-api v1 proxy-selection')
+    [ "$mihomo" = true ] || exit 2
+    printf '%s\n' '{"node":"演示节点","mode":"auto"}' ;;
+  'tui-api v1 nodes')
+    printf '%s\n' '{"snapshot":"demo","nodes":[{"label":"演示节点","alive":true,"delay_ms":45},{"label":"东京 Tokyo | 2x","alive":true,"delay_ms":32,"delay_at":1796464362},{"label":"大阪 Osaka | 0.5x","alive":true,"delay_ms":68},{"label":"备用节点","alive":false,"delay_ms":null}]}' ;;
+  'tui-api v1 node-scores')
+    [ "$mihomo" = true ] || exit 2
+    printf '%s\n' '{"snapshot":"demo","rows":[{"ip":"8.8.8.8","score":20},{"ip":"9.9.9.9","score":92,"ip_at":1796464362,"score_at":1796464363},{"ip":"9.9.9.9","score":92},{"ip":null,"score":null,"status":"exit_timeout"}],"checked":4,"rate_limited":false}' ;;
+  'tui-api v1 node-scores retry')
+    [ "$mihomo" = true ] || exit 2
+    IFS= read -r previous
+    case "$previous" in
+      *'"snapshot":"demo"'*'"status":"exit_timeout"'*) ;;
+      *) exit 2 ;;
+    esac
+    printf '%s\n' '{"snapshot":"demo","rows":[{"ip":"8.8.8.8","score":20},{"ip":"9.9.9.9","score":92,"ip_at":1796464362,"score_at":1796464363},{"ip":"9.9.9.9","score":92},{"ip":"1.1.1.1","score":0}],"checked":1,"rate_limited":false}' ;;
+  'tui-api v1 node-groups')
+    [ "$mihomo" = true ] || { printf '%s\n' '本机模拟场景中 Mihomo 未运行。' >&2; exit 2; }
+    catalog_json ;;
+  'tui-api v1 group-members demo-groups '[012])
+    members_json "$5" ;;
+  'tui-api v1 group-workspace'|'tui-api v1 group-workspace demo-groups '[012])
+    [ "$mihomo" = true ] || { printf '%s\n' '本机模拟场景中 Mihomo 未运行。' >&2; exit 2; }
+    index=${5:-0}
+    printf '{"catalog":%s,"opened":{"index":%s,"members":%s},"error":null}\n'       "$(catalog_json)" "$index" "$(members_json "$index")" ;;
+  'tui-api v1 route-group demo-proxy demo-jp')
+    printf '{"catalog":%s,"opened":{"index":0,"members":%s},"error":null}\n' "$(catalog_json)" "$(members_json 0)" ;;
+  'tui-api v1 probe-group-member demo-groups 0 demo-proxy 0'|'tui-api v1 probe-group-member demo-groups 1 demo-jp '[01])
+    printf '%s\n' '{"delay_ms":37,"measured_at":"2026-12-04 15:12:34"}' ;;
+  'tui-api v1 probe-node demo 0'|'tui-api v1 probe-node demo 1'|'tui-api v1 probe-node demo 2')
+    [ "$mihomo" = true ] || { printf '%s\n' '本机模拟场景中 Mihomo 未运行。' >&2; exit 2; }
+    case "$5" in 0) delay=43;; 1) delay=31;; 2) delay=67;; esac
+    printf '{"delay_ms":%s}\n' "$delay" ;;
+  'tui-api v1 probe-node demo 3') printf '%s\n' '模拟节点测速失败。' >&2; exit 2 ;;
+  'tui-api v1 subscriptions')
+    printf '%s\n' '{"active":"offline-demo","profiles":["offline-demo","offline-backup"]}' ;;
+  'tui-api v1 subscriptions --summary')
+    printf '%s\n' '{"active":"offline-demo","profiles":["offline-demo","offline-backup"],"summaries":[{"name":"offline-demo","used":"42 GiB","total":"200 GiB","expires":"2027-01-01","exhausted":false,"expired":false},{"name":"offline-backup","used":"50 GiB","total":"50 GiB","expires":"2026-12-01","exhausted":true,"expired":true}]}' ;;
+  'tui-api v1 subscription-details offline-demo')
+    printf '%s\n' '{"updated":"2026-12-04 09:10:11 +0900","total":"200 GiB","used":"42 GiB","remaining":"158 GiB","expires":"2027-01-01 00:00:00 +0900","sampled":"2026-12-04 10:00:00 +0900"}' ;;
+  'tui-api v1 subscription-details offline-backup')
+    printf '%s\n' '{"updated":"未知","total":"50 GiB","used":"50 GiB","remaining":"0 B","expires":"2026-12-01 00:00:00 +0900","sampled":"2026-11-30 15:00:00 +0900"}' ;;
+  'tui-api v1 device-usage 1')
+    printf '%s\n' '{"days":1,"started":"2026-12-04 10:00:00 +0900","sources":[{"label":"MacBook-Pro","ip":"192.168.1.23","mac":"a1:b2","up":52428800,"down":1288490188},{"label":"iPhone","ip":"192.168.1.24","mac":"c3:d4","up":1048576,"down":209715200}],"missed":{"up":1048576,"down":73400320}}' ;;
+  'tui-api v1 device-usage 7')
+    printf '%s\n' '{"days":7,"started":"2026-12-04 10:00:00 +0900","sources":[{"label":"MacBook-Pro","ip":"192.168.1.23","mac":"a1:b2","up":314572800,"down":8589934592},{"label":"iPhone","ip":"192.168.1.24","mac":"c3:d4","up":10485760,"down":1610612736},{"label":"路由器自身","ip":null,"mac":null,"up":1048576,"down":5242880}],"missed":{"up":10485760,"down":536870912}}' ;;
+  'wecom doctor')
+    printf '%s\n' '开机自启：已启用' '企微服务：运行中' '智能机器人：在线' \
+      '群查询：已授权 2 名成员' 'Webhook 最近成功：2026-12-04 10:00:00 +0900' ;;
+  diagnose)
+    proxy_core=READY
+    first_failed=
+    code=ROUTER_OK
+    probe=ROUTER_HTTPS=PASS
+    case "$scenario" in
+      dns-offline) first_failed='本机 DNS'; code=LOCAL_DNS; probe='FAIL: 路由器本机 dnsmasq (127.0.0.1)' ;;
+      wan-offline) first_failed='IPv4 默认路由'; code=NO_DEFAULT_ROUTE; probe='FAIL: 没有 IPv4 默认路由' ;;
+      proxy-offline) proxy_core=STOPPED; first_failed='Mihomo 进程' ;;
+    esac
+    printf '%s\n' '===== 本机模拟报告 =====' "PROXY_CORE=$proxy_core" "$probe" \
+      '===== 诊断结论 =====' "FIRST_FAILED=$first_failed" "DIAGNOSIS=$code" ;;
+  *) printf '%s\n' '本机模拟后端仅提供页面查询。' >&2; exit 2 ;;
+esac

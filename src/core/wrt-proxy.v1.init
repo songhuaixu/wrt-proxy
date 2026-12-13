@@ -1,0 +1,16 @@
+#!/bin/sh /etc/rc.common
+START=99
+STOP=09
+
+start() {
+ # A DHCP WAN may become ready after the boot service order reaches 99.
+ for n in $(seq 1 12); do
+  /usr/sbin/wrt-proxy start && return 0
+  sleep 5
+ done
+ return 1
+}
+
+stop() {
+ /usr/sbin/wrt-proxy stop
+}

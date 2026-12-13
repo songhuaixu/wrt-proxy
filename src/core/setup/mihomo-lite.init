@@ -1,0 +1,21 @@
+#!/bin/sh /etc/rc.common
+# wrt-proxy mihomo-lite managed
+START=96
+STOP=10
+USE_PROCD=1
+
+start_service() {
+ config=/etc/mihomo/config.json
+ [ ! -f /var/run/wrt-proxy/config.json ] || config=/var/run/wrt-proxy/config.json
+ procd_open_instance
+ procd_set_param command /usr/bin/mihomo -d /etc/mihomo -f "$config"
+ procd_set_param env GOMEMLIMIT=32MiB GOGC=50 GOMAXPROCS=2
+ procd_set_param respawn 3600 5 3
+ procd_set_param limits core=0
+ procd_close_instance
+ procd_open_instance usage
+ procd_set_param command /usr/sbin/wrt-proxy usage run
+ procd_set_param respawn 3600 5 0
+ procd_set_param limits core=0
+ procd_close_instance
+}
