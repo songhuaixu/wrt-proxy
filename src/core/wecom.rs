@@ -14,6 +14,7 @@ use status::Monitor;
 
 mod actions;
 mod binding;
+mod capture;
 mod cards;
 mod commands;
 mod delivery;
@@ -33,8 +34,7 @@ const VPN_STOP: &str = "var/run/wrt-proxy-wecom.vpn-stop";
 const CERTS: &str = "etc/ssl/certs/ca-certificates.crt";
 const CONFIG_ERROR: &str =
     "企微配置无效。请输入群机器人 Webhook 地址，或提供 bot_id、secret 和 user_id。";
-const USAGE: &str =
-    "用法：wrt-proxy wecom configure|enable|disable|status|doctor|test|bind|alerts|actions|name";
+const USAGE: &str = "用法：wrt-proxy wecom configure|enable|disable|status|doctor|capture|test|bind|alerts|actions|name";
 /// The name alerts and cards call this router by; `wecom name` sets it.
 const DEVICE_NAME: &str = "etc/wrt-proxy-device-name";
 const DEFAULT_DEVICE_NAME: &str = "路由器";
@@ -100,6 +100,7 @@ pub(super) enum Operation<'a> {
     Disable,
     Status,
     Doctor,
+    Capture(&'a [&'a str]),
     Bind(&'a [&'a str]),
     Alerts(&'a [&'a str]),
     Actions(&'a [&'a str]),
@@ -117,6 +118,7 @@ pub(super) fn parse<'a>(args: &'a [&'a str]) -> Result<Operation<'a>, &'static s
         ["disable"] => Operation::Disable,
         ["status"] => Operation::Status,
         ["doctor"] => Operation::Doctor,
+        ["capture", args @ ..] => Operation::Capture(args),
         ["bind", args @ ..] => Operation::Bind(args),
         ["alerts", args @ ..] => Operation::Alerts(args),
         ["actions", args @ ..] => Operation::Actions(args),
@@ -213,6 +215,7 @@ pub(super) fn run(root: &Path, operation: Operation<'_>) -> Result<(), String> {
             }
         }
         Operation::Doctor => doctor(root, &init)?,
+        Operation::Capture(args) => capture::run(root, args)?,
         Operation::Bind(args) => binding::run(root, &init, args)?,
         Operation::Alerts(args) => delivery::configure(root, args)?,
         Operation::Actions(args) => actions::run(root, &init, args)?,

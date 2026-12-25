@@ -60,7 +60,7 @@ const SELECT_ERROR: &str = "无法选中该节点，请核对完整名称。";
 const OUTPUT_ERROR: &str = "无法输出节点操作结果。";
 const USAGE: &str = "用法：wrt-proxy nodes [select <完整节点名称>|auto]";
 
-fn node_key(name: &str) -> u64 {
+pub(super) fn node_key(name: &str) -> u64 {
     let mut bytes = [0; 8];
     bytes.copy_from_slice(&Sha256::digest(name)[..8]);
     u64::from_be_bytes(bytes)
@@ -94,7 +94,7 @@ impl Controller {
         Self::from_value(&read_config(path)?)
     }
 
-    fn from_value(config: &Value) -> Result<Self, String> {
+    pub(super) fn from_value(config: &Value) -> Result<Self, String> {
         let address = config["external-controller"].as_str().ok_or(CONFIG_ERROR)?;
         let port = address
             .strip_prefix("127.0.0.1:")

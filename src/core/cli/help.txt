@@ -61,6 +61,8 @@ wrt-proxy · 路由器分流教程
   wecom disable      停止企微服务并取消开机自启。
   wecom status       查看企微服务的模式和运行状态。
   wecom doctor       检查企微依赖、群授权和本次开机的投递结果。
+  wecom capture [fault-3-<时间戳>|since <Unix秒>|check]
+                     查看本次开机的分流出口现场，或用 check 单次自检（不写历史）。
   wecom test         通过已配置的群 Webhook 发送一条测试消息。
   wecom test card    通过在线的智能机器人发送一张带按钮的测试告警卡。
   wecom bind         查看群绑定命令。

@@ -208,6 +208,21 @@ wrt-proxy wecom disable                   # 停止服务并取消开机自启
 
 配置保存在 `/etc/wrt-proxy-wecom.json`，权限是 0600。
 
+### 回查分流出口异常
+
+企微监控运行时，当前代理首次探测失败即记录现场，连续两次失败且直连可用才告警。首次失败（`first`）、确认（`confirmed`）、恢复（`recovered`）按同一故障编号关联。单次失败后正常记为 `transient`；无法用直连确认时记为 `unattributed`，不代表代理已断网。策略组切换通知不触发这项采集。
+
+```sh
+wrt-proxy wecom capture                       # 本次开机的记录，逐行 JSON
+wrt-proxy wecom capture since 1798124400      # 从指定 Unix 秒开始
+wrt-proxy wecom capture fault-3-1798124400    # 换成首条记录中的 id
+wrt-proxy wecom capture check                 # 当场采集和对照，不写历史、不发告警
+```
+
+`proxy` 和 `direct` 是原始探测，`snapshot` 是节点与资源快照；备选只读取缓存，不触发节点测速。另行补测（`followup`）最短间隔 90 秒，经代理访问 Google、Cloudflare、GitHub 并直连百度。`phase` 表示可观察到的阶段，`curl_exit=28` 表示超时；代理背后的远程 DNS 和链路故障不能仅凭本机探测判定。补测晚于原始探测，成功不代表之前没有故障。
+
+节点仅保留匿名标识，不记录访问内容。记录位于 `/var/run/wrt-proxy-exit.jsonl`，权限 0600，最多 256 KiB，超限丢弃最旧记录；OpenWrt 重启后清空。没有记录时查询不输出内容。
+
 ### 动作权限
 
 机器人的每个动作有一个权限值：

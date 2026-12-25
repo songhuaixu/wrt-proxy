@@ -4,6 +4,7 @@ use std::sync::atomic::AtomicBool;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use super::capture::{Check, Trace};
 use super::{CERTS, format_time};
 use crate::core::http;
 use crate::core::services::vpn_intranet_health;
@@ -17,7 +18,12 @@ const NOTIFIED: &str = "etc/wrt-proxy-wecom-subscription-notified";
 
 pub(super) struct Network {
     next: Instant,
-    worker: Option<JoinHandle<[Option<bool>; 2]>>,
+    worker: Option<JoinHandle<Sample>>,
+}
+
+pub(super) struct Sample {
+    pub(super) states: [Option<bool>; 2],
+    pub(super) trace: Option<Trace>,
 }
 
 impl Network {
@@ -34,7 +40,8 @@ impl Network {
         at: Instant,
         proxy: bool,
         vpn: bool,
-    ) -> Option<[Option<bool>; 2]> {
+        first: bool,
+    ) -> Option<Sample> {
         let result = if self
             .worker
             .as_ref()
@@ -51,14 +58,26 @@ impl Network {
                 self.worker = thread::Builder::new()
                     .stack_size(256 * 1024)
                     .spawn(move || {
-                        [
-                            if proxy {
-                                proxy_exit(|proxied| https(&root, proxied))
-                            } else {
-                                None
-                            },
-                            if vpn { vpn_intranet_health() } else { None },
-                        ]
+                        let mut trace = None;
+                        let exit = if proxy {
+                            proxy_exit(|proxied| {
+                                let check = measure(&root, proxied);
+                                let passed = check.passed(proxied);
+                                if proxied {
+                                    trace = Some(Trace::new(&root, check, first));
+                                } else if let Some(trace) = &mut trace {
+                                    trace.direct = Some(check);
+                                }
+                                passed
+                            })
+                        } else {
+                            None
+                        };
+                        let intranet = if vpn { vpn_intranet_health() } else { None };
+                        Sample {
+                            states: [exit, intranet],
+                            trace,
+                        }
                     })
                     .ok();
             }
@@ -67,7 +86,7 @@ impl Network {
     }
 }
 
-pub(super) fn proxy_exit(check: impl Fn(bool) -> Option<bool>) -> Option<bool> {
+pub(super) fn proxy_exit(mut check: impl FnMut(bool) -> Option<bool>) -> Option<bool> {
     if check(true)? {
         Some(true)
     } else {
@@ -76,10 +95,15 @@ pub(super) fn proxy_exit(check: impl Fn(bool) -> Option<bool>) -> Option<bool> {
 }
 
 pub(super) fn https(root: &Path, proxy: bool) -> Option<bool> {
+    measure(root, proxy).passed(proxy)
+}
+
+fn measure(root: &Path, proxy: bool) -> Check {
     let certs = root.join(CERTS);
     if !certs.is_file() {
-        return None;
+        return Check::new(Err(std::io::ErrorKind::NotFound.into()), 0);
     }
+    let started = Instant::now();
     let (origin, path, tunnel) = if proxy {
         (
             ("www.gstatic.com", "www.gstatic.com:443"),
@@ -98,12 +122,7 @@ pub(super) fn https(root: &Path, proxy: bool) -> Option<bool> {
         Duration::from_secs(4),
         http::status,
     );
-    match result {
-        Ok(code) if proxy => Some(code == 204),
-        Ok(code) => Some((200..400).contains(&code)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(_) => Some(false),
-    }
+    Check::new(result, started.elapsed().as_millis() as u64)
 }
 
 #[derive(Default)]
@@ -334,11 +353,18 @@ printf '%s\n' "$state"
         fs::write(&state, "{\"phase\":\"connected\",\"reachable\":\"yes\"}\n").unwrap();
         let mut network = Network::new();
         let scheduled = Instant::now() + PROBE_INTERVAL + Duration::from_secs(1);
-        assert!(network.sample(&root, scheduled, true, true).is_none());
+        assert!(
+            network
+                .sample(&root, scheduled, true, true, false)
+                .is_none()
+        );
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
-            if let Some(result) = network.sample(&root, scheduled, true, true) {
-                assert_eq!(result, [Some(false), Some(true)]);
+            if let Some(result) = network.sample(&root, scheduled, true, true, false) {
+                assert_eq!(result.states, [Some(false), Some(true)]);
+                let trace = result.trace.unwrap();
+                assert_eq!(trace.proxy.value()["status"], 503);
+                assert_eq!(trace.direct.unwrap().value()["status"], 200);
                 break;
             }
             assert!(

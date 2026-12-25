@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use super::actions::ActionId;
 use super::{VPN_STOP, device_name, format_time, now, vpn_stop_intent};
 use super::{
-    delivery, health,
+    capture, delivery, health,
     history::{self, Incident, Phase},
     switches,
 };
@@ -211,6 +211,38 @@ impl Service {
         }
     }
 
+    // Use the same outage start as history, including for the first unconfirmed sample.
+    fn capture_event(
+        &self,
+        previous: Option<Outage>,
+        state: State,
+        at: u64,
+    ) -> Option<(u64, &'static str)> {
+        if let Some(Event::Outage { outage, recovered }) = self.history {
+            return Some((
+                outage.at,
+                if recovered.is_some() {
+                    "recovered"
+                } else {
+                    "confirmed"
+                },
+            ));
+        }
+        if self.outage.is_some() {
+            return None;
+        }
+        if let Some(first) = self.candidate {
+            return Some((first.at, "first"));
+        }
+        match (previous, state) {
+            (Some(first), State::Up(_)) => Some((first.at, "transient")),
+            (previous, State::Unknown | State::Paused) => {
+                Some((previous.map_or(at, |p| p.at), "unattributed"))
+            }
+            _ => None,
+        }
+    }
+
     fn record(&mut self, event: Event) {
         self.history = Some(event);
         if matches!(event, Event::Outage { .. }) {
@@ -264,6 +296,7 @@ pub(super) struct Monitor<'a> {
     sampled_at: u64,
     services: [Service; SERVICES.len()],
     connectivity: health::Network,
+    recorder: capture::Recorder,
     switches: switches::Watch,
     subscription: health::Subscription,
     manual_stop_observed: bool,
@@ -294,6 +327,7 @@ impl<'a> Monitor<'a> {
                 Service::default(),
             ],
             connectivity: health::Network::new(),
+            recorder: capture::Recorder::default(),
             switches: switches::Watch::default(),
             subscription: health::Subscription::load(root),
             manual_stop_observed: false,
@@ -345,26 +379,41 @@ impl<'a> Monitor<'a> {
             State::Paused => self.switches.sample(self.root, false),
             _ => {}
         }
-        let probes = self
-            .connectivity
-            .sample(self.root, sampled, connected[0], connected[1]);
+        let exit = &self.services[3];
+        let mut probes = self.connectivity.sample(
+            self.root,
+            sampled,
+            connected[0],
+            connected[1],
+            exit.candidate.is_none() && exit.outage.is_none(),
+        );
         let causes = [
             "通过当前代理的 HTTPS 请求失败，WAN 直连可用",
             "隧道已建立，配置的探测目标不可达",
         ];
         for (index, service) in self.services[3..].iter_mut().enumerate() {
-            if !connected[index] {
-                self.states[index + 3] = State::Paused;
-                service.update(State::Paused, sampled, at);
-            } else if let Some(probes) = probes {
+            let state = if !connected[index] {
+                State::Paused
+            } else if let Some(probes) = &probes {
                 service.armed = true;
-                let state = match probes[index] {
+                match probes.states[index] {
                     Some(true) => State::Up(None),
                     Some(false) => State::Down(Issue::Service(causes[index])),
                     None => State::Unknown,
-                };
-                self.states[index + 3] = state;
-                service.update(state, sampled, at);
+                }
+            } else {
+                continue;
+            };
+            let previous = service.candidate;
+            self.states[index + 3] = state;
+            service.update(state, sampled, at);
+            // The service can stop between launching a failed probe and collecting its result.
+            if index == 0
+                && let Some(trace) = probes.as_mut().and_then(|p| p.trace.take())
+                && let Some((started, phase)) = service.capture_event(previous, state, at)
+                && (phase != "unattributed" || trace.proxy.passed(true) == Some(false))
+            {
+                self.recorder.record(self.root, trace, started, phase);
             }
         }
         for (index, service) in self.services.iter_mut().enumerate() {
@@ -937,6 +986,49 @@ mod tests {
         service.acknowledge();
         tick(&mut service, start, memory(10001), 7);
         assert!(service.next_alert(Path::new("/"), "内存").is_none());
+    }
+
+    #[test]
+    fn capture_tracks_first_failure_without_raising_or_repeating_alerts() {
+        let mut service = Service {
+            armed: true,
+            ..Service::default()
+        };
+        let down = State::Down(Issue::Service("probe"));
+        let mut sample = |state, at| {
+            let candidate = service.candidate;
+            service.update(state, Instant::now(), at);
+            let event = service.capture_event(candidate, state, at);
+            let notified = service.history.take().is_some();
+            (event, notified)
+        };
+        assert_eq!(sample(down, 100), (Some((100, "first")), false));
+        assert_eq!(
+            sample(State::Up(None), 190),
+            (Some((100, "transient")), false)
+        );
+        assert_eq!(sample(down, 280), (Some((280, "first")), false));
+        assert_eq!(sample(down, 370), (Some((280, "confirmed")), true));
+        assert_eq!(sample(down, 460), (None, false));
+        assert_eq!(sample(State::Unknown, 550), (None, false));
+        assert_eq!(
+            sample(State::Up(None), 640),
+            (Some((280, "recovered")), true)
+        );
+        assert_eq!(sample(State::Up(None), 730), (None, false));
+        assert_eq!(sample(down, 740), (Some((740, "first")), false));
+        assert_eq!(
+            sample(State::Paused, 750),
+            (Some((740, "unattributed")), false)
+        );
+        assert_eq!(
+            sample(State::Paused, 760),
+            (Some((760, "unattributed")), false)
+        );
+        assert_eq!(
+            sample(State::Unknown, 820),
+            (Some((820, "unattributed")), false)
+        );
     }
 
     #[test]
