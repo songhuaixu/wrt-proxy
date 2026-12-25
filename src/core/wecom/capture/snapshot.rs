@@ -4,7 +4,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value, json};
 
-use crate::core::nodes::{Controller, node_key};
+use crate::core::nodes::{Controller, managed_config, node_key};
 use crate::core::time::parse_timestamp;
 
 const SAMPLE_WINDOW: Duration = Duration::from_millis(400);
@@ -16,7 +16,7 @@ pub(super) fn collect(root: &Path) -> Value {
         .duration_since(UNIX_EPOCH)
         .ok()
         .map(|time| time.as_secs());
-    let config = fs::read(root.join("var/run/wrt-proxy/config.json"))
+    let mut config = fs::read(root.join("var/run/wrt-proxy/config.json"))
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
     let mem_available_kib = fs::read_to_string(root.join("proc/meminfo"))
@@ -43,6 +43,13 @@ pub(super) fn collect(root: &Path) -> Value {
         api.get_json::<Value>("/providers/proxies/primary", 1, "")
             .ok()
     });
+    if let Some(config) = config.as_mut().filter(|config| managed_config(config)) {
+        config["mode"] = controller
+            .as_ref()
+            .and_then(|api| api.get_json::<Value>("/configs", 1, "").ok())
+            .and_then(|live| live.get("mode").cloned())
+            .unwrap_or(Value::Null);
+    }
     let difference = proc_delta(&first, &second);
     let route = match (config.as_ref(), proxies.as_ref()) {
         (Some(config), Some(proxies)) => route(
@@ -105,10 +112,29 @@ fn route(config: &Value, proxies: &Value, provider: &Value, now: u64) -> Value {
     let Some(group) = groups.get(group_name) else {
         return Value::Null;
     };
-    let group_mode = match (group["type"].as_str(), group["fixed"].as_str()) {
-        (Some("URLTest" | "Fallback" | "url-test" | "fallback"), Some("")) => Some("auto"),
-        (Some("URLTest" | "Fallback" | "url-test" | "fallback"), Some(_)) => Some("fixed"),
-        _ => None,
+    let managed = group_name == "PROXY"
+        && managed_config(config)
+        && group["type"] == "Selector"
+        && group["all"].as_array().is_some_and(|members| {
+            members
+                .iter()
+                .any(|member| member == crate::core::routing::AUTO)
+        })
+        && groups
+            .get(crate::core::routing::AUTO)
+            .is_some_and(|inner| inner["type"] == "Selector");
+    let group_mode = if managed {
+        match group["now"].as_str() {
+            Some(name) if name == crate::core::routing::AUTO => Some("auto"),
+            Some(_) => Some("fixed"),
+            _ => None,
+        }
+    } else {
+        match (group["type"].as_str(), group["fixed"].as_str()) {
+            (Some("URLTest" | "Fallback" | "url-test" | "fallback"), Some("")) => Some("auto"),
+            (Some("URLTest" | "Fallback" | "url-test" | "fallback"), Some(_)) => Some("fixed"),
+            _ => None,
+        }
     };
     let mut path = Vec::new();
     let selected = group["now"]
@@ -400,6 +426,41 @@ fn proc_delta(first: &ProcSample, second: &ProcSample) -> ProcDelta {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn managed_selectors_report_the_real_leaf_and_runtime_mode() {
+        let config = json!({
+            "mode":"rule",
+            "rules":["MATCH,PROXY"],
+            "proxy-groups":[
+                {"name":"PROXY","type":"select","proxies":["WRT-AUTO","manual"],"use":["primary"]},
+                {"name":"WRT-AUTO","type":"select","hidden":true,"use":["primary"]}
+            ]
+        });
+        let mut proxies = json!({"proxies":{
+            "PROXY":{"type":"Selector","now":"WRT-AUTO","all":["WRT-AUTO","manual"]},
+            "WRT-AUTO":{"type":"Selector","now":"automatic","all":["automatic"]},
+            "automatic":{"type":"Shadowsocks","alive":true}
+        }});
+        let provider =
+            json!({"proxies":[{"name":"automatic","alive":true},{"name":"manual","alive":true}]});
+        let report = route(&config, &proxies, &provider, 0);
+        assert_eq!(report["group_mode"], "auto");
+        assert_eq!(report["outlet"], "proxy");
+        assert_eq!(report["node"]["id"], node_key("automatic"));
+        assert_eq!(report["alternatives"][0]["id"], node_key("manual"));
+        proxies["proxies"]["PROXY"]["now"] = json!("manual");
+        let report = route(&config, &proxies, &provider, 0);
+        assert_eq!(report["group_mode"], "fixed");
+        assert_eq!(report["node"]["id"], node_key("manual"));
+        let mut unmanaged = config.clone();
+        unmanaged["proxy-groups"][1]["type"] = json!("url-test");
+        let report = route(&unmanaged, &proxies, &provider, 0);
+        assert_eq!(report["group_mode"], Value::Null);
+        let mut global = config;
+        global["mode"] = json!("global");
+        assert_eq!(route(&global, &proxies, &provider, 0), Value::Null);
+    }
+
     use super::*;
     use serde_json::json;
 

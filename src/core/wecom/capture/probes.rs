@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 const METRICS: &str = "%{http_code} %{time_namelookup} %{time_connect} %{time_appconnect} %{time_pretransfer} %{time_starttransfer} %{http_connect}";
 
 /// Called from the capture worker, never from the request or UI thread.
-pub(super) fn collect() -> Value {
+pub(in crate::core) fn collect() -> Value {
     json!({
         "gstatic": probe("https://www.gstatic.com/generate_204", true, false),
         "cloudflare": probe("https://www.cloudflare.com/", true, true),
@@ -127,7 +127,7 @@ fn record(bytes: &[u8], exit_code: Option<i32>, proxied: bool, elapsed_ms: u64) 
         return json!({
             "status": null,
             "ms": elapsed_ms,
-            "phase": if exit_code == Some(28) { "timeout" } else { "unknown" },
+            "phase": "unknown",
             "curl_exit": exit_code,
         });
     };
@@ -156,6 +156,7 @@ fn record(bytes: &[u8], exit_code: Option<i32>, proxied: bool, elapsed_ms: u64) 
     };
     json!({
         "status": if tunnel_failed { None } else { metrics.status },
+        "tunnel_status": metrics.tunnel,
         "ms": elapsed_ms,
         "phase": phase,
         "curl_exit": exit_code,

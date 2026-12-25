@@ -11,6 +11,7 @@ mod notifications;
 pub(crate) mod outcome;
 mod overview;
 mod router;
+mod routing;
 mod services;
 pub(crate) use services::VPN_MISSING;
 mod setup;

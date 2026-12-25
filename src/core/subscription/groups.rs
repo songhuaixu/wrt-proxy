@@ -24,7 +24,8 @@ pub(in crate::core) const BUILTIN: [&str; 6] = [
 const AUTOMATIC_KINDS: [&str; 3] = ["url-test", "fallback", "load-balance"];
 /// Subscriptions list notices (remaining traffic, expiry, mirror sites) as nodes.
 /// Some of them pass the health check, so automatic groups must not pick them.
-const INFO_NODE_FILTER: &str = "(?i)剩余|到期|过期|重置|官网|发布页|网址|套餐|expire";
+pub(in crate::core) const INFO_NODE_FILTER: &str =
+    "(?i)剩余|到期|过期|重置|官网|发布页|网址|套餐|expire";
 
 type Events<'a> = Parser<'a, StrInput<'a>>;
 type Parse<T> = Result<T, &'static str>;

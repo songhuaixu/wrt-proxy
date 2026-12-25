@@ -738,6 +738,10 @@ fn group_controller(root: &Path, request: &Request) -> Reply {
         ("GET", ["providers", "proxies"]) => file("sources.json"),
         ("GET", ["connections"]) => file("connections"),
         ("GET", ["group"]) => Reply::ok(json!({ "proxies": groups }).to_string()),
+        ("GET", ["proxies"]) => Reply::ok(json!({
+            "proxies": groups.iter().map(|group| (group["name"].as_str().unwrap().to_owned(), group.clone()))
+                .collect::<serde_json::Map<String, Value>>()
+        }).to_string()),
         (
             "GET",
             ["proxies", member, "delay"] | ["providers", "proxies", _, member, "healthcheck"],
@@ -748,7 +752,7 @@ fn group_controller(root: &Path, request: &Request) -> Reply {
                 r#"{"delay":37}"#
             })
         }
-        ("GET", ["group", name]) => {
+        ("GET", ["group", name] | ["proxies", name]) => {
             let Some(group) = groups.iter().find(|group| group["name"] == decode(name)) else {
                 return Reply::status(404);
             };
@@ -824,6 +828,169 @@ fn group_probes(router: &Router) -> Vec<String> {
 
 fn grouped_json(router: &Router, args: &[&str]) -> Value {
     serde_json::from_str(&success(router.run_cli(args))).unwrap()
+}
+
+#[test]
+fn managed_proxy_shows_real_leaf_and_restores_auto_with_put_only() {
+    let router = grouped_router();
+    router.config(json!({"proxy-groups":[
+        {"name":"PROXY","type":"select","proxies":["WRT-AUTO","node-a","private-label"],"use":["primary"]},
+        {"name":"WRT-AUTO","type":"select","hidden":true,"use":["primary"]}
+    ]}));
+    router.write(
+        "groups.json",
+        &json!([
+            {"name":"PROXY","type":"Selector","now":"WRT-AUTO","all":["WRT-AUTO","node-a","private-label"]},
+            {"name":"WRT-AUTO","type":"Selector","now":"private-label","all":["node-a","private-label"]},
+            {"name":"OTHER","type":"Selector","now":"node-a","all":["node-a"]}
+        ])
+        .to_string(),
+    );
+    let catalog = grouped_json(&router, &["tui-api", "v1", "node-groups"]);
+    assert_eq!(catalog["groups"].as_array().unwrap().len(), 2);
+    assert_eq!(catalog["groups"][0]["current"], "[已隐藏]");
+    assert_eq!(catalog["groups"][0]["automatic"], true);
+    assert_eq!(catalog["groups"][0]["can_auto"], true);
+    let key = catalog["snapshot"].as_str().unwrap();
+    let details = grouped_json(&router, &["tui-api", "v1", "group-members", key, "0"]);
+    assert_eq!(details["members"].as_array().unwrap().len(), 2);
+    assert_eq!(details["current"], 1);
+    assert_eq!(details["fixed"], Value::Null);
+    assert_eq!(details["exit"]["state"], "resolved");
+    assert!(!details.to_string().contains("WRT-AUTO"));
+    assert_eq!(
+        success(router.run(&["group-selections", "PROXY"], None)).trim(),
+        "[已隐藏]"
+    );
+    assert_eq!(
+        grouped_json(&router, &["tui-api", "v1", "proxy-selection"]),
+        json!({"node":"[已隐藏]","mode":"auto"})
+    );
+
+    failure(
+        router.run_cli(&["nodes", "select", "WRT-AUTO"]),
+        "nodes auto",
+    );
+    let snapshot = details["snapshot"].as_str().unwrap();
+    grouped_json(
+        &router,
+        &[
+            "tui-api",
+            "v1",
+            "select-group-member",
+            key,
+            "0",
+            snapshot,
+            "0",
+        ],
+    );
+    let fixed = grouped_json(&router, &["tui-api", "v1", "group-members", key, "0"]);
+    assert_eq!(fixed["group"]["automatic"], false);
+    assert_eq!(fixed["group"]["current"], "node-a");
+    assert_eq!(fixed["fixed"], 0);
+    assert_eq!(fixed["group"]["fixed"], "node-a");
+    grouped_json(
+        &router,
+        &["tui-api", "v1", "auto-group", key, "0", snapshot],
+    );
+    let restored = grouped_json(&router, &["tui-api", "v1", "group-members", key, "0"]);
+    assert_eq!(restored["group"]["automatic"], true);
+    assert_eq!(restored["group"]["current"], "[已隐藏]");
+    assert_eq!(group_writes(&router), ["PUT PROXY", "PUT PROXY"]);
+    let writes: Vec<_> = router
+        .requests()
+        .into_iter()
+        .filter(|request| request.method == "PUT")
+        .map(|request| request.body)
+        .collect();
+    assert_eq!(writes, [r#"{"name":"node-a"}"#, r#"{"name":"WRT-AUTO"}"#]);
+}
+
+#[test]
+fn selection_uses_runtime_takeover_while_the_base_configuration_stays_urltest() {
+    let router = grouped_router();
+    router.config(json!({"proxy-groups":[
+        {"name":"PROXY","type":"select","proxies":["WRT-AUTO"],"use":["primary"]},
+        {"name":"WRT-AUTO","type":"select","hidden":true,"use":["primary"]}
+    ]}));
+    fs::create_dir_all(router.0.join("var/run/wrt-proxy")).unwrap();
+    fs::copy(
+        router.0.join("etc/mihomo/config.json"),
+        router.0.join("var/run/wrt-proxy/config.json"),
+    )
+    .unwrap();
+    router.config(json!({"proxy-groups":[{"name":"PROXY","type":"url-test","use":["primary"]}]}));
+    router.write(
+        "groups.json",
+        &json!([
+            {"name":"PROXY","type":"Selector","now":"WRT-AUTO","all":["WRT-AUTO","node-a"]},
+            {"name":"WRT-AUTO","type":"Selector","now":"node-a","hidden":true,"all":["node-a"]}
+        ])
+        .to_string(),
+    );
+    assert_eq!(
+        grouped_json(&router, &["tui-api", "v1", "proxy-selection"]),
+        json!({"node":"node-a","mode":"auto"})
+    );
+    router.write(
+        "connections",
+        &json!({"connections":[{
+            "metadata":{"host":"example.test"},
+            "rule":"Match","chains":["node-a","WRT-AUTO","PROXY"]
+        }]})
+        .to_string(),
+    );
+    let route: Value =
+        serde_json::from_str(&success(router.route_match("example.test\n"))).unwrap();
+    assert_eq!(route["routes"][0]["chain"], json!(["PROXY", "node-a"]));
+    assert_eq!(route["routes"][0]["group_ids"].as_array().unwrap().len(), 1);
+    success(router.run_cli(&["nodes", "select", "node-a"]));
+    success(router.run_cli(&["nodes", "auto"]));
+    assert_eq!(group_writes(&router), ["PUT PROXY", "PUT PROXY"]);
+    router.write(
+        "groups.json",
+        &json!([
+            {"name":"PROXY","type":"Selector","now":"WRT-AUTO","all":["WRT-AUTO","node-a"]},
+            {"name":"WRT-AUTO","type":"Selector","hidden":true,"all":["node-a"]}
+        ])
+        .to_string(),
+    );
+    let missing = grouped_json(&router, &["tui-api", "v1", "proxy-selection"]);
+    assert!(missing["node"].is_null());
+    assert!(!missing.to_string().contains("WRT-AUTO"));
+}
+
+#[test]
+fn selector_named_like_auto_without_managed_configuration_stays_manual() {
+    let router = grouped_router();
+    router.write(
+        "groups.json",
+        &json!([
+            {"name":"PROXY","type":"Selector","now":"WRT-AUTO","all":["WRT-AUTO","node-a"]},
+            {"name":"WRT-AUTO","type":"Selector","now":"node-a","all":["node-a"]}
+        ])
+        .to_string(),
+    );
+    let catalog = grouped_json(&router, &["tui-api", "v1", "node-groups"]);
+    assert_eq!(catalog["groups"].as_array().unwrap().len(), 2);
+    assert_eq!(catalog["groups"][0]["current"], "WRT-AUTO");
+    assert_eq!(catalog["groups"][0]["automatic"], Value::Null);
+    assert_eq!(catalog["groups"][0]["can_auto"], false);
+    let snapshot = catalog["snapshot"].as_str().unwrap();
+    let details = grouped_json(&router, &["tui-api", "v1", "group-members", snapshot, "0"]);
+    assert_eq!(details["members"][0]["label"], "WRT-AUTO");
+    failure(
+        router.run_cli(&[
+            "tui-api",
+            "v1",
+            "auto-group",
+            snapshot,
+            "0",
+            details["snapshot"].as_str().unwrap(),
+        ]),
+        "没有可清除",
+    );
+    assert!(router.writes().is_empty());
 }
 
 #[test]

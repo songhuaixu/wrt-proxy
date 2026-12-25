@@ -37,6 +37,15 @@ const PROVIDER: &str = "/providers/proxies/primary";
 const PROXY: &str = "/proxies/PROXY";
 const PROVIDER_ERROR: &str = "无法读取 Mihomo 配置，或 primary 订阅配置无效。";
 
+/// Called with the lifecycle lock already held by the explicit routing toggle.
+pub(in crate::core) fn sync_routing(root: &Path) -> Result<(), String> {
+    let env = Environment::new(root);
+    if !env.validate(&env.base) || !env.validate(&env.runtime) {
+        return Err("Mihomo 旧配置校验失败，选路设置未生效。".into());
+    }
+    group_sync::sync(&env).map(|_| ())
+}
+
 pub(in crate::core) struct ActiveProfile {
     pub(in crate::core) name: String,
     pub(in crate::core) ready: bool,
@@ -460,11 +469,28 @@ fn change(env: &Environment<'_>, operation: Operation<'_>) -> Result<String, Str
     let controller = running
         .then(|| Controller::from_config(&env.base).map_err(|_| "无法读取 Mihomo 控制 API 配置。"))
         .transpose()?;
-    let old_pin = if let Some(controller) = controller.as_ref().filter(|_| plan.read_pin) {
+    let old_pin = if let Some(controller) = controller
+        .as_ref()
+        .filter(|_| plan.read_pin || crate::core::routing::enabled(env.root))
+    {
         read_fixed(controller).map_err(|_| "无法读取 PROXY 节点选择。")?
     } else {
         String::new()
     };
+    let old_inner =
+        if crate::core::routing::enabled(env.root) && old_pin == crate::core::routing::AUTO {
+            let selected: Value = controller.as_ref().ok_or(INVALID_INPUT)?.get_json(
+                "/proxies/WRT-AUTO",
+                3,
+                "无法读取自动出口。",
+            )?;
+            selected["now"]
+                .as_str()
+                .ok_or("无法读取自动出口。")?
+                .to_owned()
+        } else {
+            String::new()
+        };
     let cancel = Cancellation::new()?;
     let backup = Backup::create(env)?;
     env.prepare_store()?;
@@ -474,6 +500,7 @@ fn change(env: &Environment<'_>, operation: Operation<'_>) -> Result<String, Str
         controller,
         backup,
         old_pin,
+        old_inner,
         needs_rollback: false,
     };
     let updated = transaction
@@ -508,6 +535,7 @@ struct Transaction<'a> {
     controller: Option<Controller>,
     backup: Backup,
     old_pin: String,
+    old_inner: String,
     needs_rollback: bool,
 }
 
@@ -534,9 +562,14 @@ impl Transaction<'_> {
             cancel.check()?;
             group_sync::stage(self.env)?.publish(self.env)?;
             self.restart(controller)?;
+            if crate::core::routing::enabled(self.env.root) {
+                restore_routing_choice(controller, &self.old_pin)?;
+            }
         }
         cancel.check()?;
-        if self.controller.is_some() && !verify_proxy() {
+        if let Some(controller) = &self.controller
+            && !verify_selected_proxy(controller, crate::core::routing::enabled(self.env.root))
+        {
             return Err("Mihomo 代理未通过 HTTP 204 验证。".into());
         }
         Ok(())
@@ -611,6 +644,9 @@ impl Transaction<'_> {
             };
             super::groups::apply(&mut runtime, base_config.get("proxy-groups"), source)?;
             crate::core::nodes::scores::configure(&mut runtime);
+            if crate::core::routing::enabled(self.env.root) {
+                crate::core::routing::configure(&mut runtime)?;
+            }
             write_candidate(&candidate_runtime, &runtime)?;
             if !self.env.validate(&candidate_runtime) {
                 return Err("Mihomo 运行配置校验失败。".into());
@@ -645,10 +681,12 @@ impl Transaction<'_> {
                 }
             }
             cancel.check()?;
-            if agent.is_some() {
-                if !provider_has_nodes(controller) {
-                    return Err("订阅刷新后未取得有效节点。".into());
-                }
+            if agent.is_some() && !provider_has_nodes(controller) {
+                return Err("订阅刷新后未取得有效节点。".into());
+            }
+            if crate::core::routing::enabled(self.env.root) {
+                restore_routing_choice(controller, &self.old_pin)?;
+            } else if agent.is_some() {
                 if !self.old_pin.is_empty()
                     && (controller.put_node(&self.old_pin).is_err()
                         || !read_fixed(controller).is_ok_and(|fixed| fixed == self.old_pin))
@@ -736,7 +774,10 @@ impl Transaction<'_> {
             return false;
         }
         let pin_ok = if !self.old_pin.is_empty() {
-            if controller.put_node(&self.old_pin).is_err() {
+            if controller.put_node(&self.old_pin).is_err()
+                || !read_fixed(controller).is_ok_and(|fixed| fixed == self.old_pin)
+                || !self.old_inner.is_empty() && put_inner(controller, &self.old_inner).is_err()
+            {
                 eprintln!("订阅文件已恢复，但无法恢复原先手动选中的节点。");
                 false
             } else {
@@ -745,7 +786,7 @@ impl Transaction<'_> {
         } else {
             true
         };
-        if !verify_proxy() {
+        if !verify_selected_proxy(controller, crate::core::routing::enabled(self.env.root)) {
             eprintln!("订阅文件已恢复，但旧代理未通过连通性验证。");
             return false;
         }
@@ -810,11 +851,50 @@ fn read_fixed(controller: &Controller) -> Result<String, String> {
     let response = controller.request("GET", PROXY, 3, None)?;
     let json: Value = serde_json::from_str(&response).map_err(|_| "控制接口响应无效。")?;
     let object = json.as_object().ok_or("控制接口响应无效。")?;
-    Ok(object
+    let fixed = object
         .get("fixed")
         .and_then(Value::as_str)
-        .unwrap_or_default()
-        .into())
+        .unwrap_or_default();
+    let selected =
+        if fixed.is_empty() && object.get("type").and_then(Value::as_str) == Some("Selector") {
+            object
+                .get("now")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+        } else {
+            fixed
+        };
+    Ok(selected.into())
+}
+
+fn put_inner(controller: &Controller, name: &str) -> Result<(), String> {
+    let body =
+        serde_json::to_vec(&serde_json::json!({"name": name})).map_err(|_| "无法恢复自动出口。")?;
+    controller.request("PUT", "/proxies/WRT-AUTO", 3, Some(&body))?;
+    let selected: Value = controller.get_json("/proxies/WRT-AUTO", 3, "无法确认自动出口。")?;
+    if selected["now"].as_str() == Some(name) {
+        Ok(())
+    } else {
+        Err("无法确认自动出口。".into())
+    }
+}
+
+/// Rebind a still-valid manual name to the newly built provider object; otherwise select auto.
+fn restore_routing_choice(controller: &Controller, previous: &str) -> Result<(), String> {
+    let selected: Value = controller.get_json(PROXY, 3, "无法读取当前候选。")?;
+    let members = selected["all"].as_array().ok_or("无法读取当前候选。")?;
+    let chosen = if !previous.is_empty() && members.iter().any(|member| member == previous) {
+        previous
+    } else {
+        crate::core::routing::AUTO
+    };
+    controller
+        .put_node(chosen)
+        .map_err(|_| "无法恢复原选路模式。")?;
+    if !read_fixed(controller).is_ok_and(|current| current == chosen) {
+        return Err("无法确认原选路模式。".into());
+    }
+    Ok(())
 }
 
 fn provider_has_nodes(controller: &Controller) -> bool {
@@ -894,37 +974,64 @@ fn refresh_detail(body: &str) -> Option<String> {
     .map(|(_, description)| (*description).into())
 }
 
+fn verify_selected_proxy(controller: &Controller, routing: bool) -> bool {
+    if !routing {
+        return verify_proxy();
+    }
+    match read_fixed(controller) {
+        Ok(pin) if pin == crate::core::routing::AUTO => {}
+        Ok(_) => return verify_proxy(),
+        Err(_) => return false,
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        if probe_proxy("3") == Some(true) {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline
+            || !read_fixed(controller).is_ok_and(|pin| pin == crate::core::routing::AUTO)
+            || crate::core::routing::seed(controller).is_err()
+        {
+            return false;
+        }
+        wait_second();
+    }
+}
+
 fn verify_proxy() -> bool {
     for attempt in 0..3 {
-        let result = Command::new("curl")
-            .args([
-                "-q",
-                "--silent",
-                "--max-time",
-                "20",
-                "--noproxy",
-                "",
-                "--proxy",
-                "http://127.0.0.1:7890",
-                "-o",
-                "/dev/null",
-                "-w",
-                "%{http_code}",
-                "https://www.gstatic.com/generate_204",
-            ])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output();
-        if let Ok(result) = result
-            && result.status.success()
-        {
-            return result.stdout == b"204";
+        if let Some(success) = probe_proxy("20") {
+            return success;
         }
         if attempt < 2 {
             wait_second();
         }
     }
     false
+}
+
+fn probe_proxy(timeout: &str) -> Option<bool> {
+    let result = Command::new("curl")
+        .args([
+            "-q",
+            "--silent",
+            "--max-time",
+            timeout,
+            "--noproxy",
+            "",
+            "--proxy",
+            "http://127.0.0.1:7890",
+            "-o",
+            "/dev/null",
+            "-w",
+            "%{http_code}",
+            "https://www.gstatic.com/generate_204",
+        ])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    result.status.success().then(|| result.stdout == b"204")
 }
 
 struct Cancellation {

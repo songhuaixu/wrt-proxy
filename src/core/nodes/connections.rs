@@ -35,6 +35,7 @@ pub(in crate::core) fn run(
     let snapshot = Snapshot {
         target: &target,
         labels: &PrivateLabels::new(&config, []),
+        managed: super::managed_config(&config),
     };
     let controller = Controller::from_value(&config)?;
     let report = if watch {
@@ -108,6 +109,7 @@ struct Metadata {
 struct Snapshot<'a> {
     target: &'a Target,
     labels: &'a PrivateLabels<'a>,
+    managed: bool,
 }
 
 impl<'de> Visitor<'de> for Snapshot<'_> {
@@ -183,7 +185,10 @@ impl Snapshot<'_> {
     fn record(&self, report: &mut RouteReport, paths: &mut Vec<[u8; 32]>, connection: Connection) {
         let raw_rule = connection.rule.as_deref().unwrap_or_default();
         let raw_payload = connection.rule_payload.as_deref().unwrap_or_default();
-        let raw_chain = connection.chains.unwrap_or_default();
+        let mut raw_chain = connection.chains.unwrap_or_default();
+        if self.managed {
+            raw_chain.retain(|name| name != crate::core::routing::AUTO);
+        }
         let mut path = Sha256::new();
         for part in [raw_rule, raw_payload]
             .into_iter()

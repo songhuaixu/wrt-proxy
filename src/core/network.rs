@@ -179,6 +179,11 @@ fn runtime_config(source: &OsStr, address: &OsStr) -> Result<Value, String> {
         add_vpn_socks(&mut config, &root.join(super::vpn_socks::CREDENTIALS));
     }
     super::nodes::scores::configure(&mut config);
+    if let Some(root) = config_dir.and_then(Path::parent).and_then(Path::parent)
+        && super::routing::enabled(root)
+    {
+        super::routing::configure(&mut config)?;
+    }
     Ok(config)
 }
 

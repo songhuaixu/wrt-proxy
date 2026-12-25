@@ -5,7 +5,7 @@ use std::path::Path;
 use serde_json::{Map, Value};
 
 use super::labels::PrivateLabels;
-use super::{Controller, OUTPUT_ERROR, REQUEST_ERROR, USAGE, read_config};
+use super::{Controller, OUTPUT_ERROR, REQUEST_ERROR, USAGE, managed_config, read_config};
 
 pub(in crate::core) enum Query<'a> {
     Config { dns: bool },
@@ -55,6 +55,9 @@ fn config_summary(config: &Value, dns: bool, output: &mut impl Write) -> Result<
         .map_err(|_| OUTPUT_ERROR)?;
     }
     for group in config["proxy-groups"].as_array().into_iter().flatten() {
+        if managed_config(config) && group["name"] == crate::core::routing::AUTO {
+            continue;
+        }
         writeln!(
             output,
             "GROUP={} TYPE={}",
@@ -78,6 +81,9 @@ fn group_selections(config: &Value, output: &mut impl Write) -> Result<(), Strin
     let groups = read_groups(config)?;
     let labels = PrivateLabels::new(config, groups.values());
     for (name, group) in &groups {
+        if managed_config(config) && name == crate::core::routing::AUTO {
+            continue;
+        }
         if matches!(
             group["type"].as_str(),
             Some("Selector" | "Fallback" | "URLTest" | "LoadBalance")
@@ -86,7 +92,9 @@ fn group_selections(config: &Value, output: &mut impl Write) -> Result<(), Strin
                 output,
                 "GROUP={} CURRENT_NODE={}",
                 labels.line_label(name),
-                labels.value_label(&group["now"])
+                labels.value_label(
+                    effective_current(config, &groups, name, group).unwrap_or(&Value::Null)
+                )
             )
             .map_err(|_| OUTPUT_ERROR)?;
         }
@@ -100,10 +108,36 @@ pub(in crate::core) fn group_current(path: &Path, group: &str) -> Result<String,
     let labels = PrivateLabels::new(&config, groups.values());
     let current = groups
         .get(group)
-        .and_then(|group| group["now"].as_str())
+        .and_then(|selected| effective_current(&config, &groups, group, selected))
+        .and_then(Value::as_str)
         .filter(|name| !name.is_empty())
         .ok_or(REQUEST_ERROR)?;
     Ok(labels.line_label(current).into_owned())
+}
+
+fn effective_current<'a>(
+    config: &Value,
+    groups: &'a Map<String, Value>,
+    name: &str,
+    selected: &'a Value,
+) -> Option<&'a Value> {
+    let current = &selected["now"];
+    if name == "PROXY" && managed_config(config) && current == crate::core::routing::AUTO {
+        return (selected["type"] == "Selector")
+            .then(|| groups.get(crate::core::routing::AUTO))
+            .flatten()
+            .filter(|inner| inner["type"] == "Selector")
+            .map(|inner| &inner["now"])
+            .filter(|now| {
+                now.as_str().is_some_and(|name| {
+                    name != "COMPATIBLE"
+                        && !groups
+                            .get(name)
+                            .is_some_and(|proxy| proxy["all"].is_array())
+                })
+            });
+    }
+    Some(current)
 }
 
 fn read_groups(config: &Value) -> Result<Map<String, Value>, String> {

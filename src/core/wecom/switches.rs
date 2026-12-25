@@ -188,12 +188,11 @@ impl Tracked {
         for offset in 0..len {
             let i = (self.next + offset) % len;
             let entry = &self.groups[i];
-            let Some(exit) = entry
-                .selected
-                .exit
-                .as_deref()
-                .filter(|_| entry.present && entry.needs_check)
-            else {
+            let Some(exit) = entry.selected.exit.as_deref().filter(|_| {
+                entry.present
+                    && entry.needs_check
+                    && !(entry.selected.managed && entry.selected.automatic)
+            }) else {
                 continue;
             };
             let result = if let Some((_, result)) = tested.iter().find(|(node, _)| *node == exit) {
@@ -266,8 +265,9 @@ impl Tracked {
                 let before = &entry.selected;
                 let switched = stable
                     && entry.present
-                    && before.member != selected.member
-                    && (before.exit.is_none() || before.exit != selected.exit);
+                    && (before.automatic != selected.automatic
+                        || (before.member != selected.member
+                            && (before.exit.is_none() || before.exit != selected.exit)));
                 if switched {
                     // Mihomo moving an automatic group is routine and comes in bursts; only
                     // the probe of its new outlet below can tell the owner something.
@@ -293,7 +293,7 @@ impl Tracked {
                             new: Node::from_selection(&selected),
                         });
                     }
-                    entry.needs_check = true;
+                    entry.needs_check = !(selected.managed && selected.automatic);
                 } else if entry.outage.is_none() && (!stable || before.member != selected.member) {
                     entry.needs_check = false;
                 }
@@ -426,6 +426,7 @@ mod tests {
         Selection {
             key: 1,
             automatic,
+            managed: false,
             group: "自动组".into(),
             member,
             exit: Some(name.into()),
@@ -467,6 +468,33 @@ mod tests {
         let item = history::detail(&root, &history.rows[0].id, false).unwrap();
         assert!(item.text.contains("旧节点 · 换配置"));
         assert!(item.text.contains("新节点 · 失败"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn managed_automatic_moves_leave_outlet_checks_to_the_routing_monitor() {
+        let root = std::env::temp_dir().join(format!("wrt-managed-quiet-{}", std::process::id()));
+        let mut watch = Tracked::default();
+        let mut before = selection("甲", 1, true);
+        before.managed = true;
+        watch.observe(&root, vec![before], 1, true);
+        let mut after = selection("乙", 2, true);
+        after.managed = true;
+        assert!(watch.observe(&root, vec![after], 2, true).is_empty());
+        assert!(!watch.groups[0].needs_check);
+    }
+
+    #[test]
+    fn restoring_auto_without_changing_leaf_is_still_reported_as_a_mode_change() {
+        let root = std::env::temp_dir().join(format!("wrt-mode-{}", std::process::id()));
+        fs::create_dir_all(root.join("etc")).unwrap();
+        fs::create_dir_all(root.join("var/run")).unwrap();
+        let mut watch = Tracked::default();
+        let at = now();
+        watch.observe(&root, vec![selection("甲", 1, false)], at, true);
+        let changes = watch.observe(&root, vec![selection("甲", 1, true)], at + 1, true);
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].reason, "解除固定，恢复自动选择");
         fs::remove_dir_all(root).unwrap();
     }
 

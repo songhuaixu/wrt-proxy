@@ -124,6 +124,37 @@ fn announces_manual_switches_but_only_the_outages_of_automatic_ones() {
     );
 }
 
+#[test]
+fn managed_auto_leaf_moves_do_not_claim_a_manual_switch() {
+    let mut fixture = Fixture::start_managed(managed_switch_route);
+    fixture.wait(|| fixture.snapshots() >= 1);
+    fixture.stage.store(1, Relaxed);
+    let before = fixture.snapshots();
+    fixture.wait(|| fixture.snapshots() >= before + 2);
+    assert!(
+        fixture
+            .messages()
+            .iter()
+            .all(|message| !message.contains("节点已切换")),
+        "internal automatic moves must not be reported as manual"
+    );
+    assert_eq!(fixture.requests_to(|target| target.contains("/delay?")), 0);
+    fixture.stage.store(2, Relaxed);
+    fixture.wait(|| {
+        fixture
+            .messages()
+            .iter()
+            .any(|message| message.contains("原因 · 手动切换"))
+    });
+    fixture.stop_bot();
+    let switches: Vec<_> = fixture
+        .journal()
+        .into_iter()
+        .filter(|record| record["label"] == "节点切换")
+        .collect();
+    assert_eq!(switches.len(), 1);
+}
+
 /// `wrt-proxy subscription update` and `vpn socks enable|disable` restart Mihomo. Until the
 /// provider loads, every group that uses it holds only Mihomo's `COMPATIBLE` placeholder. That
 /// gap is not an outlet failure, and when the old selection comes back nothing changed.
@@ -202,6 +233,14 @@ type Route = fn(&str, usize) -> Option<(u16, Value)>;
 
 impl Fixture {
     fn start(route: Route) -> Self {
+        Self::start_with_mode(route, false)
+    }
+
+    fn start_managed(route: Route) -> Self {
+        Self::start_with_mode(route, true)
+    }
+
+    fn start_with_mode(route: Route, managed: bool) -> Self {
         let serial = SERIAL
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -272,11 +311,14 @@ fi"#
             .flat_map(|(name, score)| key(name).to_be_bytes().into_iter().chain([score]))
             .collect();
         fs::write(root.join("var/run/wrt-proxy-last-scores.v1"), bytes).unwrap();
-        fs::write(
-            root.join("etc/mihomo/config.json"),
-            json!({"external-controller":controller.address(),"secret":"mock-token"}).to_string(),
-        )
-        .unwrap();
+        let mut config = json!({"external-controller":controller.address(),"secret":"mock-token"});
+        if managed {
+            config["proxy-groups"] = json!([
+                {"name":"PROXY","type":"select","proxies":["WRT-AUTO","old","new","third"],"use":["primary"]},
+                {"name":"WRT-AUTO","type":"select","hidden":true,"use":["primary"]}
+            ]);
+        }
+        fs::write(root.join("etc/mihomo/config.json"), config.to_string()).unwrap();
         let path = std::env::join_paths(
             std::iter::once(root.join("bin")).chain(
                 std::env::var_os("PATH")
@@ -397,6 +439,41 @@ fi"#
 fn shell(path: &Path, body: &str) {
     fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
     fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+fn managed_switch_route(target: &str, stage: usize) -> Option<(u16, Value)> {
+    if target == "/group" {
+        let (outer, inner) = match stage {
+            0 => ("WRT-AUTO", "old"),
+            1 => ("WRT-AUTO", "new"),
+            _ => ("third", "new"),
+        };
+        return Some((
+            200,
+            json!({"proxies":[
+                {"name":"PROXY","type":"Selector","now":outer,"all":["WRT-AUTO","old","new","third"]},
+                {"name":"WRT-AUTO","type":"Selector","now":inner,"all":["old","new","third"]},
+                {"name":"__wrt_proxy_ip_score","type":"Selector","now":"old","hidden":true,"all":["old"]}
+            ]}),
+        ));
+    }
+    if target == "/providers/proxies/primary" {
+        return Some((
+            200,
+            json!({"proxies":[
+                {"name":"old","alive":true,"history":[{"delay":41}]},
+                {"name":"new","alive":true,"history":[{"delay":55}]},
+                {"name":"third","alive":true,"history":[{"delay":22}]}
+            ]}),
+        ));
+    }
+    if target == "/proxies" {
+        return Some((200, json!({"proxies":{}})));
+    }
+    if target.starts_with("/proxies/") && target.contains("/delay?") {
+        return Some((200, json!({"delay":41})));
+    }
+    None
 }
 
 fn switch_route(target: &str, stage: usize) -> Option<(u16, Value)> {

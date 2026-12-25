@@ -20,6 +20,7 @@ mod commands;
 mod delivery;
 mod health;
 pub(super) mod history;
+pub(in crate::core) mod routing_monitor;
 mod scores;
 mod session;
 mod socket;

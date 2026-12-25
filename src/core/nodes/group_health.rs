@@ -15,6 +15,7 @@ const WAN_CHECK: &str = "expected=200-399&url=https%3A%2F%2Fwww.baidu.com%2F";
 pub(in crate::core) struct Selection {
     pub key: u64,
     pub automatic: bool,
+    pub(in crate::core) managed: bool,
     pub group: String,
     pub member: u64,
     pub exit: Option<String>,
@@ -40,15 +41,26 @@ impl Groups {
     }
 
     pub(in crate::core) fn selections(&self) -> Option<Vec<Selection>> {
-        let catalog = Catalog::load(&self.controller).ok()?;
+        let catalog = Catalog::load(&self.controller, &self.config).ok()?;
         let labels = PrivateLabels::new(&self.config, []);
         Some(
             catalog
                 .groups
                 .iter()
-                .filter(|group| group.can_select() && group.name != super::scores::GROUP)
+                .filter(|group| {
+                    group.can_select()
+                        && group.name != super::scores::GROUP
+                        && !(catalog.managed() && group.name == crate::core::routing::AUTO)
+                })
                 .filter_map(|group| {
-                    let member = group.current()?;
+                    let managed_leaf = catalog.managed_leaf(group);
+                    let automatic = managed_leaf.is_some()
+                        && group.current() == Some(crate::core::routing::AUTO);
+                    let member = if automatic {
+                        managed_leaf.flatten()?
+                    } else {
+                        group.current()?
+                    };
                     let exit = catalog.exit_node(group);
                     // Mihomo fills a group with this placeholder until its provider loads, as
                     // after every restart. It is no outlet: treat the group as briefly absent.
@@ -57,7 +69,11 @@ impl Groups {
                     }
                     Some(Selection {
                         key: node_key(&group.name),
-                        automatic: group.can_auto() && group.fixed.as_deref() == Some(""),
+                        managed: managed_leaf.is_some(),
+                        automatic: automatic
+                            || (managed_leaf.is_none()
+                                && group.can_auto()
+                                && group.fixed.as_deref() == Some("")),
                         group: labels.rule_label(&group.name),
                         member: node_key(member),
                         exit: exit.map(str::to_owned),

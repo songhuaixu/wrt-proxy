@@ -73,7 +73,7 @@ fn first_snapshot_survives_failed_followup_and_shares_the_history_id() {
     let root = Path::new(&root);
     let mut recorder = Recorder::default();
     for phase in ["first", "confirmed"] {
-        let mut trace = Trace::new(root, Check::new(Ok(503), 21), phase == "first");
+        let mut trace = Trace::new(root, Check::new(Ok(503), 21), phase == "first", None);
         trace.direct = Some(Check::new(Ok(200), 42));
         recorder.record(root, trace, 200, phase);
         recorder.job.take().unwrap().join().unwrap();

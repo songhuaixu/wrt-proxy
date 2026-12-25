@@ -410,10 +410,16 @@ impl<'a> Monitor<'a> {
             // The service can stop between launching a failed probe and collecting its result.
             if index == 0
                 && let Some(trace) = probes.as_mut().and_then(|p| p.trace.take())
-                && let Some((started, phase)) = service.capture_event(previous, state, at)
-                && (phase != "unattributed" || trace.proxy.passed(true) == Some(false))
             {
-                self.recorder.record(self.root, trace, started, phase);
+                match service.capture_event(previous, state, at) {
+                    Some((started, phase))
+                        if phase != "unattributed" || trace.proxy.passed(true) == Some(false) =>
+                    {
+                        self.recorder.record(self.root, trace, started, phase);
+                    }
+                    _ if matches!(state, State::Down(_)) => self.recorder.retry(self.root, trace),
+                    _ => {}
+                }
             }
         }
         for (index, service) in self.services.iter_mut().enumerate() {

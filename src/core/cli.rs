@@ -126,6 +126,7 @@ fn local_write<'a>(args: &'a [&str]) -> Option<(&'static str, &'a str)> {
         ] => ("内网 VPN SOCKS 入口", action),
         ["autostart", action @ ("enable" | "disable")] => ("分流开机自启", action),
         ["monitor", action @ ("start" | "stop")] => ("定时内存采样", action),
+        ["nodes", "routing", action @ ("enable" | "disable")] => ("自动选路接管", action),
         ["nodes", "select", _]
         | [
             "tui-api",
@@ -168,10 +169,10 @@ fn node_command<'a>(args: &'a [&'a str]) -> Result<Command<'a>, String> {
         ["score"] => vec!["scores"],
         ["score", "--json"] => vec!["scores-json"],
         ["score", "--retry"] if !io::stdin().is_terminal() => vec!["scores-retry"],
-        ["auto"] | ["select", _] => args.to_vec(),
+        ["auto"] | ["select", _] | ["routing", "status" | "enable" | "disable"] => args.to_vec(),
         _ => {
             return Err(
-                "用法：wrt-proxy nodes [score [--json|--retry]|select <完整节点名称>|auto]".into(),
+                "用法：wrt-proxy nodes [score [--json|--retry]|select <完整节点名称>|auto|routing status|enable|disable]".into(),
             );
         }
     };
@@ -360,6 +361,11 @@ mod audit_tests {
                 ("切换节点", "本机选中节点"),
             ),
             (&["nodes", "auto"], ("恢复自动选节点", "自动选择")),
+            (&["nodes", "routing", "enable"], ("自动选路接管", "enable")),
+            (
+                &["nodes", "routing", "disable"],
+                ("自动选路接管", "disable"),
+            ),
             (&["subscription", "use", "备用"], ("切换订阅", "备用")),
             (&["subscription", "rename", "备用"], ("重命名订阅", "备用")),
             (&["subscription", "add", "备用"], ("新增备用订阅", "备用")),
@@ -398,6 +404,7 @@ mod audit_tests {
             assert_eq!(local_write(&args), None, "{args:?}");
         }
         assert_eq!(local_write(&["memory-log"]), None);
+        assert_eq!(local_write(&["nodes", "routing", "status"]), None);
         assert_eq!(local_write(&["vpn", "socks", "show"]), None);
         assert_eq!(local_write(&["vpn", "socks", "status"]), None);
     }
@@ -446,7 +453,10 @@ mod parse_tests {
 
     #[test]
     fn a_misspelled_argument_at_any_layer_is_rejected() {
-        let misspelled: [&[&str]; 11] = [
+        let misspelled: [&[&str]; 14] = [
+            &["nodes", "routing"],
+            &["nodes", "routing", "start"],
+            &["nodes", "routing", "enable", "now"],
             &["monitor", "strat"],
             &["autostart", "enabel"],
             &["vpn", "conect"],
@@ -464,6 +474,9 @@ mod parse_tests {
         }
         for args in [
             &["usage", "run"][..],
+            &["nodes", "routing", "status"],
+            &["nodes", "routing", "enable"],
+            &["nodes", "routing", "disable"],
             &["usage", "show"],
             &["usage", "show", "--days", "8"],
             &["tui-api", "v1", "device-usage", "1"],

@@ -308,6 +308,8 @@ pub(super) struct Group {
     pub(super) can_select: bool,
     #[serde(default)]
     pub(super) can_auto: bool,
+    #[serde(default)]
+    pub(in crate::core) automatic: Option<bool>,
 }
 
 #[derive(Deserialize)]

@@ -1529,3 +1529,265 @@ fn vpn_socks_status_show_and_disable() {
     );
     assert!(!vpn_socks(&fixture, "bogus").status.success());
 }
+
+fn routing_fixture(controller: &Controller) -> Fixture {
+    let fixture = Fixture::new();
+    let config = json!({
+        "external-controller": controller.address(), "secret": "private-token",
+        "listeners": [{"listen": "192.168.1.1"}],
+        "proxy-providers": {"primary": {"type":"http", "url":"https://example.test/provider",
+            "path":"./providers/primary.yaml"}},
+        "proxy-groups": [{"name":"PROXY","type":"url-test","use":["primary"],
+            "url":"https://www.gstatic.com/generate_204","interval":1800}],
+        "rules":["MATCH,PROXY"]
+    });
+    fixture.write("etc/mihomo/config.json", &config.to_string());
+    fixture.write("var/run/wrt-proxy/config.json", &config.to_string());
+    fixture.write("var/run/wrt-proxy/active", "");
+    fixture.write("tmp/.test", "");
+    fixture.executable("usr/bin/mihomo", "exit 0");
+    fixture.executable("bin/mihomo", "exit 0");
+    fixture.executable("bin/grep", "exec /usr/bin/grep \"$@\"");
+    fixture.executable(
+        "bin/netstat",
+        "echo 'tcp 0 0 127.0.0.1:7890 0.0.0.0:* LISTEN'",
+    );
+    fixture.executable("bin/curl", "printf 204");
+    fixture.executable("bin/pidof", "echo 123");
+    fixture
+}
+
+fn routing_cli(fixture: &Fixture, action: &str) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_wrt-proxy"))
+        .arg("--router-root")
+        .arg(&fixture.0)
+        .args(["nodes", "routing", action])
+        .env("PATH", fixture.0.join("bin"))
+        .env("QA_ROOT", &fixture.0)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn routing_enable_and_disable_keep_a_manual_choice_and_base_configuration() {
+    use std::sync::{Arc, Mutex};
+    let selected = Arc::new(Mutex::new("node-one".to_owned()));
+    let api_selected = Arc::clone(&selected);
+    let controller = Controller::start("private-token", move |request| {
+        match request.line().as_str() {
+            "GET /proxies/PROXY" => {
+                let current = api_selected.lock().unwrap();
+                Reply::ok(format!(
+                    r#"{{"type":"Selector","now":"{current}","fixed":"{current}"}}"#
+                ))
+            }
+            "GET /providers/proxies/primary" => Reply::ok(r#"{"proxies":[{"name":"node-one"}]}"#),
+            "PUT /proxies/PROXY" => {
+                let value: Value = serde_json::from_str(&request.body).unwrap();
+                *api_selected.lock().unwrap() = value["name"].as_str().unwrap().to_owned();
+                Reply::status(204)
+            }
+            _ => Reply::status(404),
+        }
+    });
+    let fixture = routing_fixture(&controller);
+    let base = fs::read(fixture.0.join("etc/mihomo/config.json")).unwrap();
+    fixture.executable(
+        "etc/init.d/mihomo-lite",
+        "echo \"$1\" >> \"$QA_ROOT/restarts\"",
+    );
+    stdout(routing_cli(&fixture, "enable"));
+    let runtime: Value = serde_json::from_str(&runtime_text(&fixture)).unwrap();
+    assert_eq!(runtime["proxy-groups"][0]["type"], "select");
+    assert_eq!(runtime["proxy-groups"][0]["proxies"][0], "WRT-AUTO");
+    assert_eq!(&*selected.lock().unwrap(), "node-one");
+    assert!(fixture.0.join("etc/wrt-proxy-routing").is_file());
+
+    stdout(routing_cli(&fixture, "disable"));
+    let runtime: Value = serde_json::from_str(&runtime_text(&fixture)).unwrap();
+    assert_eq!(runtime["proxy-groups"][0]["type"], "url-test");
+    assert_eq!(&*selected.lock().unwrap(), "node-one");
+    assert_eq!(
+        fs::read(fixture.0.join("etc/mihomo/config.json")).unwrap(),
+        base
+    );
+    assert!(!fixture.0.join("etc/wrt-proxy-routing").exists());
+}
+
+#[test]
+fn routing_enable_migrates_the_working_automatic_leaf() {
+    use std::sync::{Arc, Mutex};
+    let state = Arc::new(Mutex::new((
+        false,
+        "node-good".to_owned(),
+        "node-bad".to_owned(),
+    )));
+    let api_state = Arc::clone(&state);
+    let controller = Controller::start("private-token", move |request| {
+        let mut state = api_state.lock().unwrap();
+        match request.line().as_str() {
+            "GET /proxies/PROXY" => Reply::ok(
+                json!({
+                    "type": if state.0 { "Selector" } else { "URLTest" },
+                    "now": state.1, "fixed":""
+                })
+                .to_string(),
+            ),
+            "GET /proxies/WRT-AUTO" => {
+                Reply::ok(json!({"type":"Selector", "now":state.2}).to_string())
+            }
+            "GET /providers/proxies/primary" => {
+                Reply::ok(r#"{"proxies":[{"name":"node-good"},{"name":"node-bad"}]}"#)
+            }
+            "PUT /proxies/PROXY" => {
+                state.0 = true;
+                state.1 = serde_json::from_str::<Value>(&request.body).unwrap()["name"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                Reply::status(204)
+            }
+            "PUT /proxies/WRT-AUTO" => {
+                state.2 = serde_json::from_str::<Value>(&request.body).unwrap()["name"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                Reply::status(204)
+            }
+            _ => Reply::status(404),
+        }
+    });
+    let fixture = routing_fixture(&controller);
+    fixture.executable("etc/init.d/mihomo-lite", "exit 0");
+    stdout(routing_cli(&fixture, "enable"));
+    let state = state.lock().unwrap();
+    assert_eq!(state.1, "WRT-AUTO");
+    assert_eq!(state.2, "node-good");
+}
+
+#[test]
+fn routing_failed_disable_restores_enabled_layout_and_marker() {
+    let controller = Controller::start("private-token", |request| match request.line().as_str() {
+        "GET /proxies/PROXY" => Reply::ok(r#"{"type":"Selector","now":"node-one"}"#),
+        "GET /providers/proxies/primary" => Reply::ok(r#"{"proxies":[{"name":"node-one"}]}"#),
+        _ => Reply::status(404),
+    });
+    let fixture = routing_fixture(&controller);
+    fixture.executable("etc/init.d/mihomo-lite", "exit 0");
+    stdout(routing_cli(&fixture, "enable"));
+    let previous = runtime_text(&fixture);
+    fixture.executable(
+        "etc/init.d/mihomo-lite",
+        "grep -q WRT-AUTO \"$QA_ROOT/var/run/wrt-proxy/config.json\"",
+    );
+    let error = stderr(&routing_cli(&fixture, "disable"));
+    assert!(error.contains("恢复"), "{error}");
+    assert_eq!(runtime_text(&fixture), previous);
+    assert!(fixture.0.join("etc/wrt-proxy-routing").is_file());
+}
+
+#[test]
+fn routing_start_applies_enabled_layout_without_touching_base_config() {
+    let controller = Controller::start("private-token", |request| match request.line().as_str() {
+        "GET /proxies/PROXY" => Reply::ok(r#"{"type":"Selector","now":"WRT-AUTO","fixed":""}"#),
+        "GET /proxies/WRT-AUTO" => Reply::ok(r#"{"type":"Selector","now":"node-one","fixed":""}"#),
+        "GET /providers/proxies/primary" => Reply::ok(r#"{"proxies":[{"name":"node-one"}]}"#),
+        _ => Reply::status(404),
+    });
+    let fixture = lifecycle_fixture();
+    let original = json!({
+        "external-controller": controller.address(), "secret": "private-token",
+        "listeners":[{"listen":"127.0.0.1"}],
+        "proxy-providers":{"primary":{"type":"http","url":"https://example.test/sub",
+            "path":"./providers/primary.yaml"}},
+        "proxy-groups":[{"name":"PROXY","type":"url-test","use":["primary"],
+            "url":"https://www.gstatic.com/generate_204","interval":1800}],
+        "rules":["MATCH,PROXY"]
+    })
+    .to_string();
+    fixture.write("etc/mihomo/config.json", &original);
+    fixture.write("etc/wrt-proxy-routing", "on\n");
+    stdout(network_cli(&fixture, "start", "ok"));
+    let runtime: Value = serde_json::from_str(&runtime_text(&fixture)).unwrap();
+    assert_eq!(runtime["proxy-groups"][0]["type"], "select");
+    assert!(
+        runtime["proxy-groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|group| group["name"] == "WRT-AUTO" && group["type"] == "select")
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.0.join("etc/mihomo/config.json")).unwrap(),
+        original
+    );
+}
+
+#[test]
+fn routing_subscription_update_rebuilds_groups_and_keeps_manual_selection() {
+    let controller = Controller::start("private-token", |request| match request.line().as_str() {
+        "GET /proxies/PROXY" => {
+            Reply::ok(r#"{"type":"Selector","now":"node-one","all":["WRT-AUTO","node-one"]}"#)
+        }
+        "GET /providers/proxies/primary" => Reply::ok(r#"{"proxies":[{"name":"node-one"}]}"#),
+        "PUT /providers/proxies/primary" | "PUT /proxies/PROXY" => Reply::status(204),
+        _ => Reply::status(404),
+    });
+    let fixture = routing_fixture(&controller);
+    fixture.executable("etc/init.d/mihomo-lite", "exit 0");
+    stdout(routing_cli(&fixture, "enable"));
+    fixture.write(
+        "etc/mihomo/providers/primary.yaml",
+        "proxy-groups: [{name: added-group, type: select, proxies: [node-one]}]\n",
+    );
+    let updated = Command::new(env!("CARGO_BIN_EXE_wrt-proxy"))
+        .args(["--core", "router-subscription"])
+        .arg(&fixture.0)
+        .arg("update")
+        .env("PATH", fixture.0.join("bin"))
+        .env("QA_ROOT", &fixture.0)
+        .output()
+        .unwrap();
+    stdout(updated);
+    let runtime: Value = serde_json::from_str(&runtime_text(&fixture)).unwrap();
+    let groups = runtime["proxy-groups"].as_array().unwrap();
+    assert_eq!(groups[0]["type"], "select");
+    assert!(groups.iter().any(|group| group["name"] == "WRT-AUTO"));
+    assert!(groups.iter().any(|group| group["name"] == "added-group"));
+    assert!(controller.requests().iter().any(|request| {
+        request.line() == "PUT /proxies/PROXY"
+            && serde_json::from_str::<Value>(&request.body)
+                .is_ok_and(|body| body["name"] == "node-one")
+    }));
+    assert!(
+        !controller
+            .requests()
+            .iter()
+            .any(|request| request.target.contains("healthcheck")
+                || request.target.contains("delay"))
+    );
+}
+
+#[test]
+fn routing_restart_failure_restores_previous_runtime_and_marker() {
+    let controller = Controller::start("private-token", |request| match request.line().as_str() {
+        "GET /proxies/PROXY" => Reply::ok(r#"{"type":"URLTest","now":"node-one","fixed":""}"#),
+        "GET /providers/proxies/primary" => Reply::ok(r#"{"proxies":[{"name":"node-one"}]}"#),
+        _ => Reply::status(404),
+    });
+    let fixture = routing_fixture(&controller);
+    let previous = runtime_text(&fixture);
+    fixture.executable(
+        "etc/init.d/mihomo-lite",
+        "grep -q WRT-AUTO \"$QA_ROOT/var/run/wrt-proxy/config.json\" && exit 1\n\
+         echo \"$1\" >> \"$QA_ROOT/restarts\"",
+    );
+    let error = stderr(&routing_cli(&fixture, "enable"));
+    assert!(error.contains("恢复"), "{error}");
+    assert_eq!(runtime_text(&fixture), previous);
+    assert!(!fixture.0.join("etc/wrt-proxy-routing").exists());
+    assert_eq!(
+        fs::read_to_string(fixture.0.join("restarts")).unwrap(),
+        "restart\n"
+    );
+}

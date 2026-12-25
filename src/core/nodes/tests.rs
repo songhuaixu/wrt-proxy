@@ -85,7 +85,7 @@ fn dashboard_reports_the_live_node_independently_from_the_fixed_preference() {
         (json!({"now": "Osaka"}), "Osaka", "unknown"),
     ] {
         let group: GroupSelection = serde_json::from_value(group).unwrap();
-        let encoded = serde_json::to_value(group.selection(&config)).unwrap();
+        let encoded = serde_json::to_value(group.selection(&config, None)).unwrap();
         assert_eq!(
             encoded,
             json!({"node": expected_node, "mode": expected_mode})
@@ -95,9 +95,25 @@ fn dashboard_reports_the_live_node_independently_from_the_fixed_preference() {
         serde_json::from_value(json!({"now": "x".repeat(MAX_NODE_NAME_BYTES + 1), "fixed": ""}))
             .unwrap();
     assert_eq!(
-        serde_json::to_value(long.selection(&config)).unwrap(),
+        serde_json::to_value(long.selection(&config, None)).unwrap(),
         json!({"node": null, "mode": "auto"})
     );
+}
+
+#[test]
+fn routing_arguments_accept_only_complete_explicit_actions() {
+    for action in ["status", "enable", "disable"] {
+        let arguments = ["routing", action].map(OsString::from);
+        assert!(matches!(parse(&arguments), Ok(Operation::Routing(parsed)) if parsed == action));
+    }
+    for arguments in [
+        vec!["routing"],
+        vec!["routing", "start"],
+        vec!["routing", "enable", "extra"],
+    ] {
+        let arguments: Vec<_> = arguments.into_iter().map(OsString::from).collect();
+        assert!(parse(&arguments).is_err());
+    }
 }
 
 #[test]

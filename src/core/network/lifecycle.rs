@@ -195,7 +195,14 @@ impl Lifecycle<'_> {
             }
             thread::sleep(Duration::from_secs(1));
         }
-        if !proxy_reaches_internet(signals)? {
+        let routing = crate::core::routing::enabled(self.root)
+            .then(|| {
+                crate::core::nodes::Controller::from_config(
+                    &self.root.join("etc/mihomo/config.json"),
+                )
+            })
+            .transpose()?;
+        if !proxy_reaches_internet(signals, routing.as_ref())? {
             return Err("代理连通性检查失败，已撤销本次启动。".into());
         }
         signals.check()?;
@@ -501,7 +508,10 @@ const PROXY_CHECK_WINDOW: Duration = Duration::from_secs(30);
 const PROXY_CHECK_PAUSE: Duration = Duration::from_secs(2);
 
 /// Whether a request through Mihomo succeeds within `PROXY_CHECK_WINDOW`.
-fn proxy_reaches_internet(signals: &Signals) -> Result<bool, String> {
+fn proxy_reaches_internet(
+    signals: &Signals,
+    routing: Option<&crate::core::nodes::Controller>,
+) -> Result<bool, String> {
     let deadline = Instant::now() + PROXY_CHECK_WINDOW;
     loop {
         signals.check()?;
@@ -509,7 +519,7 @@ fn proxy_reaches_internet(signals: &Signals) -> Result<bool, String> {
             "curl",
             &[
                 "-m",
-                "10",
+                if routing.is_some() { "3" } else { "10" },
                 "-sS",
                 "--proxy",
                 "http://127.0.0.1:7890",
@@ -525,6 +535,9 @@ fn proxy_reaches_internet(signals: &Signals) -> Result<bool, String> {
         }
         if Instant::now() + PROXY_CHECK_PAUSE >= deadline {
             return Ok(false);
+        }
+        if let Some(api) = routing {
+            crate::core::routing::seed(api)?;
         }
         thread::sleep(PROXY_CHECK_PAUSE);
     }

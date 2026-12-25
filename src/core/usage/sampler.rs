@@ -14,6 +14,7 @@ use super::tally::{self, Delta, Open};
 use crate::core::nodes::Controller;
 use crate::core::router::Lock;
 use crate::core::time::utc_offset;
+use crate::core::wecom::routing_monitor;
 
 const INTERVAL: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
@@ -33,14 +34,22 @@ pub(super) fn run(root: &Path) -> Result<(), String> {
     }
     let _lock = Lock::exclusive(&root.join(LOCK), true).map_err(|_| "设备流量统计已在运行。")?;
     let mut sampler = Sampler::start(root)?;
+    let mut routing = None;
     while !stop.load(Ordering::Relaxed) {
         let round = Instant::now();
+        if routing.as_ref().is_none_or(thread::JoinHandle::is_finished) {
+            routing = routing_monitor::usage_worker(root);
+        }
         sampler.step();
         while !stop.load(Ordering::Relaxed) && round.elapsed() < INTERVAL {
             thread::sleep(NAP.min(INTERVAL.saturating_sub(round.elapsed())));
         }
     }
-    sampler.finish()
+    let saved = sampler.finish();
+    if let Some(worker) = routing {
+        worker.join().map_err(|_| "出口监控线程异常退出。")?;
+    }
+    saved
 }
 
 struct Sampler<'a> {

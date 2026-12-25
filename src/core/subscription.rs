@@ -5,7 +5,7 @@ use std::io::{self, BufReader, Read, Write};
 use std::path::Path;
 
 pub(super) mod groups;
-mod transaction;
+pub(in crate::core) mod transaction;
 
 pub(super) use transaction::{
     UsageAlert, active_profile, alert_usage, subscription_sample, valid_name,

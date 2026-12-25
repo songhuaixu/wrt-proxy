@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 
 use super::{format_time, history::Incident, now, private_file, replace};
 
-mod probes;
+pub(in crate::core) mod probes;
 mod snapshot;
 #[cfg(test)]
 mod tests;
@@ -39,6 +39,17 @@ impl Check {
         }
     }
 
+    pub(in crate::core) fn network_failure(&self) -> bool {
+        matches!(
+            self.result,
+            Err(ErrorKind::TimedOut
+                | ErrorKind::ConnectionRefused
+                | ErrorKind::ConnectionReset
+                | ErrorKind::BrokenPipe
+                | ErrorKind::NotConnected)
+        )
+    }
+
     pub(super) fn value(&self) -> Value {
         let error = self.result.err().map(|kind| match kind {
             ErrorKind::TimedOut => "timeout",
@@ -56,11 +67,17 @@ pub(super) struct Trace {
     pub(super) proxy: Check,
     pub(super) direct: Option<Check>,
     snapshot: Option<JoinHandle<Value>>,
+    round: Option<super::routing_monitor::Round>,
 }
 
 impl Trace {
     // Start observing immediately, without waiting for the WAN check or the next monitor tick.
-    pub(super) fn new(root: &Path, proxy: Check, first: bool) -> Self {
+    pub(super) fn new(
+        root: &Path,
+        proxy: Check,
+        first: bool,
+        round: Option<super::routing_monitor::Round>,
+    ) -> Self {
         let at = now();
         let snapshot = if first && proxy.passed(true) == Some(false) {
             let root = root.to_owned();
@@ -73,6 +90,7 @@ impl Trace {
             proxy,
             direct: None,
             snapshot,
+            round,
         }
     }
 }
@@ -88,7 +106,13 @@ pub(super) struct Recorder {
 }
 
 impl Recorder {
-    pub(super) fn record(&mut self, root: &Path, trace: Trace, started: u64, phase: &'static str) {
+    pub(super) fn record(
+        &mut self,
+        root: &Path,
+        mut trace: Trace,
+        started: u64,
+        phase: &'static str,
+    ) {
         if self.job.as_ref().is_some_and(|j| !j.is_finished()) {
             return;
         }
@@ -98,6 +122,13 @@ impl Recorder {
         if probe {
             self.last_probes = Some(Instant::now());
         }
+        let round = trace.round.take().filter(|_| {
+            trace.proxy.network_failure()
+                && trace
+                    .direct
+                    .as_ref()
+                    .is_some_and(|check| check.passed(false) == Some(true))
+        });
         let root = root.to_owned();
         self.job = worker().spawn(move || {
             let id = Incident { service: 3, started, group: None }.id();
@@ -106,22 +137,50 @@ impl Recorder {
                 None => snapshot::collect(&root),
             };
             let entry = json!({"id":id, "at":trace.at, "time":format_time(&root, trace.at),
-                "phase":phase, "proxy":trace.proxy.value(), "direct":trace.direct.map(|d| d.value()),
-                "snapshot":snapshot, "followup":probe});
+                "phase":phase, "proxy":trace.proxy.value(), "direct":trace.direct.as_ref().map(Check::value),
+                "snapshot":snapshot, "followup":probe || round.is_some()});
             // Persist before active checks: a stalled destination must not cost the original snapshot.
             if append(&root, &entry).is_err() {
                 eprintln!("{ERROR}");
                 return;
             }
-            if probe {
+            if probe || round.is_some() {
                 let at = now();
                 let checks = probes::collect();
                 let entry = json!({"id":id,"phase":"followup","at":at,"time":format_time(&root, at),"checks":checks});
                 if append(&root, &entry).is_err() {
                     eprintln!("{ERROR}");
+                    return;
+                }
+                if let Some(round) = round {
+                    round.finish(&root, &trace.proxy, trace.direct.as_ref(), &checks);
                 }
             }
         }).ok();
+    }
+
+    pub(super) fn retry(&mut self, root: &Path, mut trace: Trace) {
+        if self.job.as_ref().is_some_and(|j| !j.is_finished()) {
+            return;
+        }
+        let Some(round) = trace.round.take() else {
+            return;
+        };
+        if !trace.proxy.network_failure()
+            || trace
+                .direct
+                .as_ref()
+                .is_none_or(|d| d.passed(false) != Some(true))
+        {
+            return;
+        }
+        let root = root.to_owned();
+        self.job = worker()
+            .spawn(move || {
+                let checks = probes::collect();
+                round.finish(&root, &trace.proxy, trace.direct.as_ref(), &checks);
+            })
+            .ok();
     }
 }
 

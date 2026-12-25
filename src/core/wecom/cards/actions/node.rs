@@ -15,6 +15,14 @@ const PAGE_SIZE: usize = 3;
 const NO_GROUP: &str = "当前没有可查看的分流分组。";
 const NAME_PAGE: usize = 64;
 
+fn mode(automatic: Option<bool>) -> &'static str {
+    match automatic {
+        Some(true) => "自动选择",
+        Some(false) => "手动固定",
+        None => "由分组策略决定",
+    }
+}
+
 pub(in crate::core::wecom) struct Comparison {
     group: GroupKey,
     note: &'static str,
@@ -163,7 +171,10 @@ impl Change {
             "{}:{:?}:{:?}",
             members.snapshot, members.fixed, members.current
         );
-        Ok((stamp, current))
+        Ok((
+            stamp,
+            format!("{current} · {}", mode(members.group.automatic)),
+        ))
     }
 
     pub(super) fn execute(self, root: &Path, stamp: &str) -> Result<View, String> {
@@ -256,7 +267,14 @@ pub(super) fn groups(root: &Path, page: usize) -> Result<View, String> {
             label: short(&group.label),
         };
         view = view
-            .field(&key.label, group.current.as_deref().unwrap_or("未知"))
+            .field(
+                &key.label,
+                format!(
+                    "{} · {}",
+                    group.current.as_deref().unwrap_or("未知"),
+                    mode(group.automatic)
+                ),
+            )
             .button(key.label.clone(), Action::Read(Read::Members(key.window())));
     }
     if (page + 1) * PAGE_SIZE < catalog.groups.len() {
@@ -280,8 +298,9 @@ pub(super) fn members(root: &Path, window: Window) -> Result<View, String> {
     let mut view = View::new(
         &window.group.label,
         format!(
-            "当前 · {}\n{} 个节点或子组",
+            "当前 · {}\n{} · {} 个节点或子组",
             details.group.current.as_deref().unwrap_or("未知"),
+            mode(details.group.automatic),
             found.len()
         ),
     );
@@ -332,7 +351,7 @@ pub(super) fn actions(root: &Path, group: GroupKey) -> Result<View, String> {
         .as_ref()
         .map(|exit| exit.hops.join(" → "))
         .unwrap_or_else(|| "未知".into());
-    let mut view = View::new(&group.label, chain);
+    let mut view = View::new(&group.label, chain).field("选择模式", mode(details.group.automatic));
     if details.group.can_select {
         view = view.button("推荐备用节点", Action::Read(Read::Recommend(group.clone())));
     }
@@ -592,6 +611,38 @@ pub(super) fn candidate_view(
 mod tests {
     use super::*;
     use crate::core::wecom::cards::{Audience, Cards, Visitor};
+
+    #[test]
+    fn node_confirmation_distinguishes_pinning_the_same_automatic_leaf() {
+        let change = Change {
+            group: GroupKey {
+                catalog: "catalog".into(),
+                index: 0,
+                profile: "primary".into(),
+                label: "PROXY".into(),
+            },
+            snapshot: "members".into(),
+            index: Some(0),
+            label: "node-a".into(),
+            retest: false,
+        };
+        let mut members: serde_json::Value = serde_json::json!({
+            "group":{"label":"PROXY","current":"node-a","can_select":true,"can_auto":true,"automatic":true},
+            "snapshot":"members","members":[{"label":"node-a","group":false,"can_probe":true}],
+            "current":0,"fixed":null,"exit":null
+        });
+        let automatic = change
+            .state(&serde_json::from_value(members.clone()).unwrap())
+            .unwrap();
+        assert!(automatic.1.contains("自动"));
+        members["group"]["automatic"] = serde_json::json!(false);
+        members["fixed"] = serde_json::json!(0);
+        let manual = change
+            .state(&serde_json::from_value(members).unwrap())
+            .unwrap();
+        assert!(manual.1.contains("手动"));
+        assert_ne!(automatic.0, manual.0);
+    }
 
     #[test]
     fn comparison_wraps_metrics_and_details_preserve_every_part_of_a_long_name() {

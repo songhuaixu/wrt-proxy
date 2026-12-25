@@ -5,7 +5,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use super::capture::{Check, Trace};
-use super::{CERTS, format_time};
+use super::{CERTS, format_time, routing_monitor};
 use crate::core::http;
 use crate::core::services::vpn_intranet_health;
 use crate::core::subscription::UsageAlert;
@@ -59,12 +59,17 @@ impl Network {
                     .stack_size(256 * 1024)
                     .spawn(move || {
                         let mut trace = None;
+                        let mut round = if proxy {
+                            routing_monitor::start(&root)
+                        } else {
+                            None
+                        };
                         let exit = if proxy {
                             proxy_exit(|proxied| {
                                 let check = measure(&root, proxied);
                                 let passed = check.passed(proxied);
                                 if proxied {
-                                    trace = Some(Trace::new(&root, check, first));
+                                    trace = Some(Trace::new(&root, check, first, round.take()));
                                 } else if let Some(trace) = &mut trace {
                                     trace.direct = Some(check);
                                 }
@@ -98,7 +103,7 @@ pub(super) fn https(root: &Path, proxy: bool) -> Option<bool> {
     measure(root, proxy).passed(proxy)
 }
 
-fn measure(root: &Path, proxy: bool) -> Check {
+pub(super) fn measure(root: &Path, proxy: bool) -> Check {
     let certs = root.join(CERTS);
     if !certs.is_file() {
         return Check::new(Err(std::io::ErrorKind::NotFound.into()), 0);

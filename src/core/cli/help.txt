@@ -48,6 +48,9 @@ wrt-proxy · 路由器分流教程
   nodes score --retry          从标准输入读取上次 JSON，仅补查未取得分数的节点。
   nodes select <完整节点名称>  把 PROXY 组固定到指定节点。
   nodes auto                   取消固定选择，让 PROXY 组恢复自动选节点。
+  nodes routing status         查看 Rust 选路开关、当前模式和最近一次故障转移结果。
+  nodes routing enable         由 Rust 接管默认出口，健康时不换节点。重载 Mihomo，可能短暂断流。
+  nodes routing disable        恢复原自动选路。降级到旧版程序前先执行，同样会重载 Mihomo。
   把 <完整节点名称> 换成实际节点名。有空格时加引号，例如 wrt-proxy nodes select '香港 01'。
 
 开机自启

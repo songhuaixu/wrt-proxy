@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use super::router::Lock;
+use super::{router::Lock, routing};
 
 pub(super) mod connections;
 pub(super) mod group_health;
@@ -58,7 +58,32 @@ const MAX_RESPONSE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_NODE_NAME_BYTES: usize = 4096;
 const SELECT_ERROR: &str = "无法选中该节点，请核对完整名称。";
 const OUTPUT_ERROR: &str = "无法输出节点操作结果。";
-const USAGE: &str = "用法：wrt-proxy nodes [select <完整节点名称>|auto]";
+
+pub(in crate::core) fn managed_config(config: &Value) -> bool {
+    let groups = config["proxy-groups"].as_array();
+    let group = |name: &str| {
+        groups?
+            .iter()
+            .find(|group| group["name"].as_str() == Some(name))
+    };
+    let (Some(outer), Some(inner)) = (group("PROXY"), group(routing::AUTO)) else {
+        return false;
+    };
+    outer["type"] == "select"
+        && inner["type"] == "select"
+        && inner["hidden"] == true
+        && outer["proxies"]
+            .as_array()
+            .is_some_and(|names| names.first().and_then(Value::as_str) == Some(routing::AUTO))
+        && outer["use"]
+            .as_array()
+            .is_some_and(|names| names.len() == 1 && names[0] == "primary")
+        && inner["use"]
+            .as_array()
+            .is_some_and(|names| names.len() == 1 && names[0] == "primary")
+}
+const USAGE: &str =
+    "用法：wrt-proxy nodes [select <完整节点名称>|auto|routing status|enable|disable]";
 
 pub(super) fn node_key(name: &str) -> u64 {
     let mut bytes = [0; 8];
@@ -237,15 +262,20 @@ enum SelectionMode {
 }
 
 impl GroupSelection {
-    fn selection<'a>(&'a self, config: &Value) -> ProxySelection<'a> {
+    fn selection<'a>(&'a self, config: &Value, leaf: Option<&'a str>) -> ProxySelection<'a> {
         let name = self.now.as_deref().filter(|name| !name.is_empty());
-        let mode = match (self.fixed.as_deref(), self.group_type.as_deref(), name) {
-            (Some(""), _, _) => SelectionMode::Auto,
-            (Some(_), _, _) | (None, Some("Selector"), Some(_)) => SelectionMode::Fixed,
-            _ => SelectionMode::Unknown,
+        let mode = if leaf.is_some() {
+            SelectionMode::Auto
+        } else {
+            match (self.fixed.as_deref(), self.group_type.as_deref(), name) {
+                (Some(""), _, _) => SelectionMode::Auto,
+                (Some(_), _, _) | (None, Some("Selector"), Some(_)) => SelectionMode::Fixed,
+                _ => SelectionMode::Unknown,
+            }
         };
         ProxySelection {
-            node: name
+            node: leaf
+                .or(name)
                 .filter(|name| name.len() <= MAX_NODE_NAME_BYTES)
                 .map(|name| labels::PrivateLabels::new(config, []).line_label(name)),
             mode,
@@ -255,12 +285,42 @@ impl GroupSelection {
 
 pub(super) fn proxy_selection(path: &Path, output: &mut impl Write) -> Result<(), String> {
     let config = read_config(path)?;
-    let group: GroupSelection =
-        Controller::from_value(&config)?.get_json(PROXY, 2, REQUEST_ERROR)?;
+    let controller = Controller::from_value(&config)?;
+    let group: GroupSelection = controller.get_json(PROXY, 2, REQUEST_ERROR)?;
     if group.now.is_none() && group.fixed.is_none() {
         return Err(REQUEST_ERROR.into());
     }
-    write_json(output, &group.selection(&config))
+    let leaf = if managed_config(&config)
+        && group.group_type.as_deref() == Some("Selector")
+        && group.now.as_deref() == Some(routing::AUTO)
+    {
+        let inner: GroupSelection =
+            controller.get_json(&format!("/proxies/{}", routing::AUTO), 2, REQUEST_ERROR)?;
+        if inner.group_type.as_deref() != Some("Selector") {
+            return Err(REQUEST_ERROR.into());
+        }
+        inner.now.filter(|name| {
+            valid_selection(name)
+                && !matches!(
+                    name.as_str(),
+                    "PROXY" | "COMPATIBLE" | "DIRECT" | "REJECT" | "REJECT-DROP"
+                )
+                && name != routing::AUTO
+                && name != scores::GROUP
+        })
+    } else {
+        None
+    };
+    let mut selection = group.selection(&config, leaf.as_deref());
+    if managed_config(&config)
+        && group.group_type.as_deref() == Some("Selector")
+        && group.now.as_deref() == Some(routing::AUTO)
+        && leaf.is_none()
+    {
+        selection.node = None;
+        selection.mode = SelectionMode::Unknown;
+    }
+    write_json(output, &selection)
 }
 
 pub(in crate::core) enum NodeCommand<'a> {
@@ -326,6 +386,7 @@ impl<'a> NodeCommand<'a> {
 }
 
 pub(in crate::core) enum Operation<'a> {
+    Routing(&'a str),
     Group(groups::Operation<'a>),
     Summary(summary::Query<'a>),
     Node(NodeCommand<'a>),
@@ -333,6 +394,14 @@ pub(in crate::core) enum Operation<'a> {
 
 /// Parses the arguments after the router root.
 pub(in crate::core) fn parse(args: &[OsString]) -> Result<Operation<'_>, String> {
+    if args.first().is_some_and(|argument| argument == "routing") {
+        return match args {
+            [_, action] if matches!(action.to_str(), Some("status" | "enable" | "disable")) => {
+                Ok(Operation::Routing(action.to_str().expect("matched action")))
+            }
+            _ => Err(USAGE.into()),
+        };
+    }
     if let Some(operation) = groups::Operation::parse(args)? {
         return Ok(Operation::Group(operation));
     }
@@ -354,6 +423,7 @@ pub(super) fn run(args: &[OsString]) -> Result<(), String> {
         return Err("路由器根目录必须是绝对路径。".into());
     }
     let command = match parse(command)? {
+        Operation::Routing(action) => return routing::run(root, action),
         Operation::Group(operation) => {
             return groups::run(root, operation, &mut io::stdout().lock());
         }
@@ -398,13 +468,45 @@ pub(super) fn run(args: &[OsString]) -> Result<(), String> {
             scores::run(root, &controller, &config, json, retry, output)
         }
         NodeCommand::Auto { json } => {
-            controller
-                .request("DELETE", PROXY, 3, None)
-                .map_err(|_| "无法恢复 PROXY 自动选节点。")?;
+            let managed = if managed_config(&config) {
+                let outer: GroupSelection = controller.get_json(PROXY, 3, REQUEST_ERROR)?;
+                let inner: GroupSelection = controller.get_json(
+                    &format!("/proxies/{}", routing::AUTO),
+                    3,
+                    REQUEST_ERROR,
+                )?;
+                outer.group_type.as_deref() == Some("Selector")
+                    && inner.group_type.as_deref() == Some("Selector")
+            } else {
+                false
+            };
+            if managed {
+                controller
+                    .put_node(routing::AUTO)
+                    .map_err(|_| "无法恢复 PROXY 自动选节点。")?;
+                let actual: GroupSelection = controller.get_json(PROXY, 3, REQUEST_ERROR)?;
+                if actual.now.as_deref() != Some(routing::AUTO) {
+                    return Err("自动选择请求已提交，当前选择无法确认。".into());
+                }
+            } else {
+                controller
+                    .request("DELETE", PROXY, 3, None)
+                    .map_err(|_| "无法恢复 PROXY 自动选节点。")?;
+            }
             write_result(output, "PROXY 已恢复自动选节点。", json)
         }
-        NodeCommand::Select(name) => select(&controller, name, false, output),
-        NodeCommand::SelectStdin => select(&controller, &input_name, false, output),
+        NodeCommand::Select(name) => {
+            if managed_config(&config) && name == routing::AUTO {
+                return Err("请用 nodes auto 恢复自动选择。".into());
+            }
+            select(&controller, name, false, output)
+        }
+        NodeCommand::SelectStdin => {
+            if managed_config(&config) && input_name == routing::AUTO {
+                return Err("请用 nodes auto 恢复自动选择。".into());
+            }
+            select(&controller, &input_name, false, output)
+        }
         NodeCommand::SelectIndex {
             snapshot,
             index,
@@ -476,6 +578,27 @@ fn read_stdin_name(input: impl Read) -> Result<String, String> {
 }
 
 fn read_config(path: &Path) -> Result<Value, String> {
+    let root = path
+        .parent()
+        .filter(|parent| {
+            path.file_name().is_some_and(|name| name == "config.json")
+                && parent.ends_with("etc/mihomo")
+        })
+        .and_then(|parent| parent.parent()?.parent());
+    if let Some(root) = root {
+        let runtime = root.join("var/run/wrt-proxy/config.json");
+        if runtime.is_file() {
+            match read_config_file(&runtime) {
+                Ok(config) if managed_config(&config) => return Ok(config),
+                Err(error) if routing::enabled(root) => return Err(error),
+                _ => {}
+            }
+        }
+    }
+    read_config_file(path)
+}
+
+fn read_config_file(path: &Path) -> Result<Value, String> {
     let file = File::open(path).map_err(|_| CONFIG_ERROR)?;
     let value: Value = serde_json::from_reader(BufReader::new(file)).map_err(|_| CONFIG_ERROR)?;
     if !value.is_object() {

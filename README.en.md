@@ -158,6 +158,14 @@ The scenarios are `normal`, `low-memory`, `vpn-offline`, `proxy-offline`, `dns-o
 | `wrt-proxy memory` | Show Mihomo's resident memory and the router's available memory |
 | `wrt-proxy monitor start` | Sample memory every 5 minutes into a log |
 
+### Rust-managed default exit (optional)
+
+Upgrading alone does not enable failover. Run `wrt-proxy nodes routing status` to check the setting, live mode and last failover result. For the default `PROXY` URL-test group backed by `primary`, use `wrt-proxy nodes routing enable` while routing is running. `wrt-proxy nodes routing disable` restores Mihomo's original selection policy. **Both operations reload Mihomo and may interrupt connections. Disable this feature before downgrading to a version without it.**
+
+`nodes select '<node>'` pins the exit and suspends automatic changes. `nodes auto` hands it back. Rust keeps a working exit even if a faster node is available. On a failed 90-second probe it checks direct connectivity and three proxied targets. It changes the exit only if the direct check succeeds and all three proxy checks clearly fail. This does not change the two-sample alert threshold.
+
+Candidates come from recent Mihomo health records, not extra node tests. Rust tries at most two alternatives per round, verifies the exit after each change and attempts to restore the original node if both fail and the selection is still under its control. Failed nodes have a ten-minute cooldown. When WeCom is off, `usage run` handles failover. If neither process is running, Mihomo can still forward traffic but automatic failover stops. New connections use the new exit; existing ones may not move.
+
 ## WeCom alerts and group chat control
 
 The WeCom service is a separate long-running process. procd starts it and starts it again at boot. It checks the router every 15 seconds. A problem must be seen twice in a row before it alerts, and the recovery message includes how long the outage lasted.

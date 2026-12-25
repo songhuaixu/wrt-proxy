@@ -15,8 +15,8 @@ use crate::route_match::MAX_ROUTE_HOPS;
 
 use super::{
     Controller, Lock, MAX_NODE_NAME_BYTES, ProbeScope, ResponseError, encode_segment,
-    labels::PrivateLabels, node_snapshot, read_config, require_running, selection_body,
-    valid_selection, valid_snapshot, write_json, write_result,
+    labels::PrivateLabels, managed_config, node_snapshot, read_config, require_running,
+    selection_body, valid_selection, valid_snapshot, write_json, write_result,
 };
 
 const MAX_EXIT_HOPS: usize = 16;
@@ -224,19 +224,36 @@ impl<T> Group<T> {
         self.fixed.as_deref().filter(|name| valid_name(name))
     }
 
-    fn display(&self, labels: &PrivateLabels<'_>) -> GroupView<'_> {
+    fn display<'a>(
+        &'a self,
+        labels: &PrivateLabels<'_>,
+        managed_leaf: Option<Option<&'a str>>,
+    ) -> GroupView<'a> {
+        let automatic =
+            managed_leaf.is_some() && self.current() == Some(crate::core::routing::AUTO);
         GroupView {
             label: labels.line_label(&self.name),
             kind: self.kind,
-            current: self.current().map(|name| labels.line_label(name)),
-            fixed: self.fixed().map(|name| labels.line_label(name)),
+            current: if automatic {
+                managed_leaf.flatten().map(|name| labels.line_label(name))
+            } else {
+                self.current().map(|name| labels.line_label(name))
+            },
+            fixed: if managed_leaf.is_some() && !automatic {
+                self.current().map(|name| labels.line_label(name))
+            } else {
+                self.fixed().map(|name| labels.line_label(name))
+            },
             can_select: self.can_select(),
-            can_auto: self.can_auto(),
-            automatic: self
-                .fixed
-                .as_ref()
-                .filter(|_| self.can_auto())
-                .map(String::is_empty),
+            can_auto: managed_leaf.is_some() || self.can_auto(),
+            automatic: if managed_leaf.is_some() {
+                Some(automatic)
+            } else {
+                self.fixed
+                    .as_ref()
+                    .filter(|_| self.can_auto())
+                    .map(String::is_empty)
+            },
         }
     }
 }
@@ -245,10 +262,11 @@ pub(super) struct Catalog {
     pub(super) groups: Vec<Group<IgnoredAny>>,
     visible: Vec<usize>,
     snapshot: String,
+    routing_leaf: Option<Option<String>>,
 }
 
 impl Catalog {
-    pub(super) fn load(controller: &Controller) -> Result<Self, String> {
+    pub(super) fn load(controller: &Controller, config: &Value) -> Result<Self, String> {
         #[derive(Deserialize)]
         struct Response {
             proxies: Option<Vec<Group<IgnoredAny>>>,
@@ -267,16 +285,44 @@ impl Catalog {
         if groups.windows(2).any(|pair| pair[0].name == pair[1].name) {
             return Err(BAD_GROUP.into());
         }
+        let routing_leaf = if managed_config(config) {
+            let outer = groups.iter().find(|group| group.name == "PROXY");
+            let inner = groups
+                .iter()
+                .find(|group| group.name == crate::core::routing::AUTO);
+            match (outer, inner) {
+                (Some(outer), Some(inner))
+                    if outer.kind == Kind::Selector && inner.kind == Kind::Selector =>
+                {
+                    Some(
+                        inner
+                            .current()
+                            .filter(|name| {
+                                !builtin(name) && !groups.iter().any(|group| group.name == *name)
+                            })
+                            .map(str::to_owned),
+                    )
+                }
+                _ => return Err(BAD_GROUP.into()),
+            }
+        } else {
+            None
+        };
         let visible: Vec<_> = groups
             .iter()
             .enumerate()
-            .filter_map(|(index, group)| (!group.hidden).then_some(index))
+            .filter_map(|(index, group)| {
+                (!group.hidden
+                    && !(routing_leaf.is_some() && group.name == crate::core::routing::AUTO))
+                    .then_some(index)
+            })
             .collect();
         let snapshot = node_snapshot(visible.iter().map(|&index| groups[index].name.as_str()))?;
         Ok(Self {
             groups,
             visible,
             snapshot,
+            routing_leaf,
         })
     }
 
@@ -286,9 +332,21 @@ impl Catalog {
             groups: self
                 .visible
                 .iter()
-                .map(|&index| self.groups[index].display(labels))
+                .map(|&index| {
+                    self.groups[index].display(labels, self.managed_leaf(&self.groups[index]))
+                })
                 .collect(),
         }
+    }
+
+    pub(in crate::core) fn managed_leaf<T>(&self, group: &Group<T>) -> Option<Option<&str>> {
+        (group.name == "PROXY")
+            .then(|| self.routing_leaf.as_ref().map(|leaf| leaf.as_deref()))
+            .flatten()
+    }
+
+    pub(in crate::core) fn managed(&self) -> bool {
+        self.routing_leaf.is_some()
     }
 
     fn resolve(&self, target: Target<'_>) -> Result<&Group<IgnoredAny>, String> {
@@ -321,9 +379,11 @@ impl Catalog {
 
     fn exit<'a>(&'a self, members: &'a Members, labels: &PrivateLabels<'_>) -> ExitView<'a> {
         let (names, state) = self.exit_path(members);
+        let managed = self.managed_leaf(members).is_some();
         ExitView {
             hops: names
                 .into_iter()
+                .filter(|name| !(managed && *name == crate::core::routing::AUTO))
                 .map(|name| labels.line_label(name))
                 .collect(),
             state,
@@ -369,13 +429,16 @@ impl Catalog {
 type Members = Group<Vec<String>>;
 
 impl Members {
-    fn load(controller: &Controller, name: &str) -> Result<Self, String> {
+    fn load(controller: &Controller, name: &str, managed: bool) -> Result<Self, String> {
         let mut group: Self = group_request(controller, "GET", "group", name, None, decode)?;
         if group.name != name || group.hidden || group.all.is_none() {
             return Err(Recoverable::CatalogChanged.raise());
         }
         if let Some(members) = &mut group.all {
-            members.retain(|member| member != super::scores::GROUP);
+            members.retain(|member| {
+                member != super::scores::GROUP
+                    && !(managed && name == "PROXY" && member == crate::core::routing::AUTO)
+            });
         }
         Ok(group)
     }
@@ -403,12 +466,24 @@ impl Members {
         include_catalog: bool,
     ) -> Result<MembersView<'a>, String> {
         let members = self.choices()?;
-        let current = self
-            .current()
+        let managed_leaf = catalog.managed_leaf(self);
+        let current =
+            if managed_leaf.is_some() && self.current() == Some(crate::core::routing::AUTO) {
+                managed_leaf.flatten()
+            } else {
+                self.current()
+            }
             .and_then(|name| members.iter().position(|m| m == name));
-        let fixed = self
-            .fixed()
-            .and_then(|name| members.iter().position(|m| m == name));
+        let fixed = if managed_leaf.is_some() {
+            if self.current() == Some(crate::core::routing::AUTO) {
+                None
+            } else {
+                current
+            }
+        } else {
+            self.fixed()
+                .and_then(|name| members.iter().position(|m| m == name))
+        };
         let rows = members
             .iter()
             .map(|member| {
@@ -421,7 +496,7 @@ impl Members {
             })
             .collect();
         Ok(MembersView {
-            group: self.display(labels),
+            group: self.display(labels, managed_leaf),
             identity: node_snapshot([self.name.as_str()])?,
             snapshot: self.snapshot(members)?,
             members: rows,
@@ -477,11 +552,15 @@ pub(super) fn run_guarded(
     let config = read_config(&root.join("etc/mihomo/config.json"))?;
     let controller = Controller::from_value(&config)?;
     let labels = PrivateLabels::new(&config, []);
-    let catalog = Catalog::load(&controller)?;
+    let catalog = Catalog::load(&controller, &config)?;
     match operation {
         Operation::Catalog => write_json(output, &catalog.display(&labels)),
         Operation::Members(target) => {
-            let members = Members::load(&controller, &catalog.resolve(target)?.name)?;
+            let members = Members::load(
+                &controller,
+                &catalog.resolve(target)?.name,
+                catalog.managed(),
+            )?;
             write_json(output, &members.view(&catalog, &labels, true)?)
         }
         Operation::Workspace(target) => workspace(&controller, &catalog, &labels, target, output),
@@ -499,7 +578,11 @@ pub(super) fn run_guarded(
             )
         }
         Operation::Probe(target, snapshot, index) => {
-            let group = Members::load(&controller, &catalog.resolve(target)?.name)?;
+            let group = Members::load(
+                &controller,
+                &catalog.resolve(target)?.name,
+                catalog.managed(),
+            )?;
             let member = confirmed_member(&group, snapshot, index)?;
             if catalog.has_group(member) || builtin(member) {
                 return Err("请选择可测速的具体代理节点。".into());
@@ -517,6 +600,7 @@ pub(super) fn run_guarded(
         }
         Operation::Select(target, snapshot, index) => change(
             &controller,
+            &catalog,
             &catalog.resolve(target)?.name,
             snapshot,
             Some(index),
@@ -525,6 +609,7 @@ pub(super) fn run_guarded(
         ),
         Operation::Auto(target, snapshot) => change(
             &controller,
+            &catalog,
             &catalog.resolve(target)?.name,
             snapshot,
             None,
@@ -599,7 +684,9 @@ fn workspace(
     let candidate =
         index.and_then(|index| catalog.visible.get(index).map(|&actual| (index, actual)));
     let members = candidate
-        .map(|(_, actual)| Members::load(controller, &catalog.groups[actual].name))
+        .map(|(_, actual)| {
+            Members::load(controller, &catalog.groups[actual].name, catalog.managed())
+        })
         .transpose();
     let (opened, error) = match (candidate, members) {
         (Some((index, _)), Ok(Some(members))) => match members.view(catalog, labels, false) {
@@ -665,13 +752,18 @@ pub(in crate::core) fn score_members(
         return Err("每次可对比 1 到 3 个候选节点。".into());
     }
     require_running()?;
-    let controller = Controller::from_config(&root.join("etc/mihomo/config.json"))?;
-    let catalog = Catalog::load(&controller)?;
+    let config = read_config(&root.join("etc/mihomo/config.json"))?;
+    let controller = Controller::from_value(&config)?;
+    let catalog = Catalog::load(&controller, &config)?;
     let target = Target {
         catalog: catalog_snapshot,
         index: group_index,
     };
-    let group = Members::load(&controller, &catalog.resolve(target)?.name)?;
+    let group = Members::load(
+        &controller,
+        &catalog.resolve(target)?.name,
+        catalog.managed(),
+    )?;
     let names = indices
         .iter()
         .map(|&index| {
@@ -687,21 +779,34 @@ pub(in crate::core) fn score_members(
 
 fn change(
     controller: &Controller,
+    catalog: &Catalog,
     name: &str,
     snapshot: &str,
     index: Option<usize>,
     expected: Option<super::GroupPrecondition<'_>>,
     output: &mut impl Write,
 ) -> Result<(), String> {
-    let group = Members::load(controller, name)?;
+    let group = Members::load(controller, name, catalog.managed())?;
+    let managed_leaf = catalog.managed_leaf(&group);
     if let Some(expected) = expected {
         let members = group.choices()?;
         let index_of = |name: Option<&str>| {
             name.and_then(|name| members.iter().position(|member| member == name))
         };
-        if index_of(group.current()) != expected.current
-            || index_of(group.fixed()) != expected.fixed
-        {
+        let current =
+            if managed_leaf.is_some() && group.current() == Some(crate::core::routing::AUTO) {
+                managed_leaf.flatten()
+            } else {
+                group.current()
+            };
+        let fixed = if managed_leaf.is_some() {
+            (group.current() != Some(crate::core::routing::AUTO))
+                .then_some(current)
+                .flatten()
+        } else {
+            group.fixed()
+        };
+        if index_of(current) != expected.current || index_of(fixed) != expected.fixed {
             return Err("当前节点选择已变化，请重新确认。".into());
         }
     }
@@ -717,17 +822,26 @@ fn change(
         if group.snapshot(group.choices()?)? != snapshot {
             return Err(Recoverable::MembersChanged.raise());
         }
-        if !group.can_auto() {
-            return Err("此分组没有可清除的固定选择。".into());
+        if managed_leaf.is_some() {
+            let body = selection_body(crate::core::routing::AUTO)?;
+            group_request(controller, "PUT", "proxies", name, Some(&body), |_| Ok(()))?;
+        } else {
+            if !group.can_auto() {
+                return Err("此分组没有可清除的固定选择。".into());
+            }
+            group_request(controller, "DELETE", "proxies", name, None, |_| Ok(()))?;
         }
-        group_request(controller, "DELETE", "proxies", name, None, |_| Ok(()))?;
         None
     };
-    let actual =
-        Members::load(controller, name).map_err(|_| Recoverable::WriteUnverified.raise())?;
-    let applied = match selected {
-        Some(member) if !actual.can_auto() => actual.current() == Some(member),
-        _ => actual.fixed() == selected && actual.fixed.is_some(),
+    let actual = Members::load(controller, name, catalog.managed())
+        .map_err(|_| Recoverable::WriteUnverified.raise())?;
+    let applied = if managed_leaf.is_some() {
+        actual.current() == Some(selected.unwrap_or(crate::core::routing::AUTO))
+    } else {
+        match selected {
+            Some(member) if !actual.can_auto() => actual.current() == Some(member),
+            _ => actual.fixed() == selected && actual.fixed.is_some(),
+        }
     };
     if !applied || actual.kind != group.kind {
         return Err(Recoverable::WriteUnverified.raise());
