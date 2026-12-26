@@ -38,6 +38,8 @@ struct Record {
     detail: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     fault: Option<Fault>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    episode: Option<Box<super::switches::Episode>>,
     /// Marks a line that updates an earlier record without moving it to newest.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     in_place: bool,
@@ -62,7 +64,7 @@ enum Kind {
     },
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(in crate::core::wecom) struct Incident {
     pub(super) service: usize,
     pub(super) started: u64,
@@ -115,6 +117,10 @@ struct Fault {
     phase: Phase,
     last_good: Option<u64>,
     handled_at: Option<u64>,
+    // The selected outlet can change before recovery. Never infer the original
+    // shared failure from the selection seen after a daemon restart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    switch_node: Option<u64>,
 }
 
 impl Record {
@@ -133,6 +139,7 @@ impl Record {
                 phase,
                 last_good: None,
                 handled_at: None,
+                switch_node: None,
             })
         })?;
         matches!(fault.phase, Phase::Open | Phase::Recovered).then_some((incident, fault))
@@ -320,7 +327,58 @@ pub(super) fn fault(
     last_good: Option<u64>,
     detail: &str,
 ) {
+    let record = fault_record(incident, label, at, phase, last_good, detail);
+    let _ = save(root, record);
+}
+
+// A switch ends observation, not necessarily the failure. Keep the row
+// readable on older releases without inventing an open or recovered incident.
+pub(super) fn interrupted(root: &Path, incident: Incident, at: u64, detail: &str) {
     let record = Record {
+        version: VERSION,
+        id: incident.id(),
+        at,
+        kind: Kind::Fault {
+            service: incident.service,
+        },
+        label: "分流出口".into(),
+        summary: "分流出口 · 换线前未确认".into(),
+        detail: detail.chars().take(300).collect(),
+        fault: None,
+        episode: None,
+        in_place: false,
+    };
+    let _ = save(root, record);
+}
+
+pub(super) fn switch_open(
+    root: &Path,
+    incident: Incident,
+    last_good: Option<u64>,
+    detail: &str,
+    node: u64,
+) {
+    let mut record = fault_record(
+        incident,
+        "分流出口",
+        incident.started,
+        Phase::Open,
+        last_good,
+        detail,
+    );
+    record.fault.as_mut().unwrap().switch_node = Some(node);
+    let _ = save(root, record);
+}
+
+fn fault_record(
+    incident: Incident,
+    label: &str,
+    at: u64,
+    phase: Phase,
+    last_good: Option<u64>,
+    detail: &str,
+) -> Record {
+    Record {
         version: VERSION,
         id: incident.id(),
         at,
@@ -334,10 +392,11 @@ pub(super) fn fault(
             phase,
             last_good,
             handled_at: None,
+            switch_node: None,
         }),
+        episode: None,
         in_place: false,
-    };
-    let _ = save(root, record);
+    }
 }
 
 pub(super) struct FollowUp {
@@ -363,21 +422,53 @@ pub(super) fn follow_up(root: &Path, incident: Incident) -> Result<FollowUp, Str
     })
 }
 
-pub(super) fn open_switch_outages(root: &Path) -> Vec<(Incident, Option<u64>)> {
-    let current = now();
-    records(root)
-        .ok()
-        .into_iter()
-        .flat_map(|(entries, _)| entries.into_iter().rev())
-        .filter_map(|entry| {
-            let (incident, fault) = entry.incident()?;
-            (incident.group.is_some()
-                && fault.phase == Phase::Open
-                && current.saturating_sub(entry.at) <= RETENTION)
-                .then_some((incident, fault.last_good))
-        })
-        .take(crate::core::nodes::group_health::MAX_GROUPS)
-        .collect()
+#[derive(Default)]
+pub(super) struct SwitchHistory {
+    pub open: Vec<(Incident, Option<u64>, Option<u64>)>,
+    pub episodes: Vec<super::switches::Episode>,
+}
+
+pub(super) fn switch_history(root: &Path) -> SwitchHistory {
+    use crate::core::nodes::group_health::MAX_GROUPS;
+    let mut state = SwitchHistory::default();
+    let Ok((entries, _)) = records(root) else {
+        return state;
+    };
+    for entry in entries.into_iter().rev() {
+        let Some((incident, fault)) = entry.incident() else {
+            continue;
+        };
+        if incident.group.is_none() {
+            continue;
+        }
+        if fault.phase == Phase::Open && state.open.len() < MAX_GROUPS {
+            state
+                .open
+                .push((incident, fault.last_good, fault.switch_node));
+        }
+        if let Some(episode) = entry.episode
+            && state.episodes.len() < MAX_GROUPS
+            && episode.primary == incident
+        {
+            state.episodes.push(*episode);
+        }
+    }
+    state
+}
+
+// Keep the notification identity on the original record even if that group
+// recovers first. Updating it must not reorder the per-group timeline.
+pub(super) fn checkpoint(root: &Path, episode: &super::switches::Episode, active: bool) {
+    let id = episode.primary.id();
+    let _ = store(root, |entries, _| {
+        let mut record = entries
+            .iter()
+            .find(|r| r.id == id)
+            .ok_or(STORE_ERROR)?
+            .clone();
+        record.episode = active.then(|| Box::new(episode.clone()));
+        Ok((record, Placement::InPlace))
+    });
 }
 
 pub(super) fn mark_handled(root: &Path, incident: Incident) -> Result<(), String> {
@@ -462,6 +553,7 @@ pub(super) fn node_switch(root: &Path, at: u64, reason: &str, group: &str, old: 
             bounded(new),
         ),
         fault: None,
+        episode: None,
         in_place: false,
     };
     let _ = save(root, record);
@@ -496,6 +588,7 @@ impl Operation {
                 .take(300)
                 .collect(),
             fault: None,
+            episode: None,
             in_place: false,
         };
         let stored = save(root, record.clone()).is_ok();
@@ -616,11 +709,12 @@ fn save(root: &Path, record: Record) -> Result<(), &'static str> {
     store(root, |entries, _| {
         let mut record = record;
         if let Some(previous) = entries.iter().find(|entry| entry.id == record.id)
-            && let Some((_, previous)) = previous.incident()
+            && let Some((_, prior)) = previous.incident()
             && let Some(fault) = &mut record.fault
         {
-            fault.handled_at = previous.handled_at;
-            fault.last_good = previous.last_good.or(fault.last_good);
+            record.episode.clone_from(&previous.episode);
+            fault.handled_at = prior.handled_at;
+            fault.last_good = prior.last_good.or(fault.last_good);
         }
         Ok((record, Placement::Latest))
     })
@@ -867,7 +961,7 @@ mod tests {
             None,
             "连接失败",
         );
-        assert_eq!(open_switch_outages(&root)[0].0.id(), scoped.id());
+        assert_eq!(switch_history(&root).open[0].0.id(), scoped.id());
         fault(
             &root,
             scoped,
@@ -877,7 +971,7 @@ mod tests {
             None,
             "已恢复",
         );
-        assert!(open_switch_outages(&root).is_empty());
+        assert!(switch_history(&root).open.is_empty());
         fs::remove_dir_all(root).unwrap();
     }
 

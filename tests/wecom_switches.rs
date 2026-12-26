@@ -42,9 +42,9 @@ fn announces_manual_switches_but_only_the_outages_of_automatic_ones() {
     assert_eq!(fixture.probes(), 0);
 
     fixture.stage.store(1, Relaxed);
-    fixture.wait(|| fixture.messages().len() >= 3);
+    fixture.wait(|| !fixture.messages().is_empty());
     let initial = fixture.messages();
-    assert_eq!(initial.len(), 3, "{initial:?}");
+    assert_eq!(initial.len(), 1, "{initial:?}");
     assert!(initial[0].contains("节点已切换"));
     assert!(initial[0].contains("分组 · SELECT"));
     assert!(initial[0].contains("原因 · 手动切换"));
@@ -59,33 +59,24 @@ fn announces_manual_switches_but_only_the_outages_of_automatic_ones() {
         initial[0]
     );
     assert!(initial[0].contains("切换时间"));
-    // Mihomo moving the automatic group stays quiet, yet its new outlet is still probed.
-    assert!(
-        initial[1..]
-            .iter()
-            .all(|message| message.contains("分组出口中断"))
-    );
-    assert!(
-        initial[1..]
-            .iter()
-            .any(|message| message.contains("分组 · AUTO"))
-    );
-    assert_eq!(fixture.probes(), 1, "one probe for the shared outlet");
-
+    // The same failed probe covers both groups. Neither the first failure nor
+    // its retry one sampling interval later should send an outage.
+    assert_eq!(fixture.probes(), 1);
     fixture.wait(|| fixture.snapshots() >= 5);
-    assert_eq!(
-        fixture.messages(),
-        initial,
-        "repeat failures must not resend the alerts"
-    );
-    fixture.stage.store(2, Relaxed);
-    fixture.wait(|| fixture.messages().len() >= 5);
+    assert_eq!(fixture.messages(), initial);
+    assert_eq!(fixture.probes(), 2);
+    fixture.wait(|| fixture.messages().len() >= 2);
     let messages = fixture.messages();
-    assert!(
-        messages[3..]
-            .iter()
-            .all(|message| message.contains("分组出口已恢复"))
-    );
+    assert_eq!(messages.len(), 2, "{messages:?}");
+    assert!(messages[1].contains("分组出口中断"));
+    assert!(messages[1].contains("AUTO") && messages[1].contains("SELECT"));
+
+    fixture.stage.store(2, Relaxed);
+    fixture.wait(|| fixture.messages().len() >= 3);
+    let messages = fixture.messages();
+    assert_eq!(messages.len(), 3, "{messages:?}");
+    assert!(messages[2].contains("分组出口已恢复"));
+    assert!(messages[2].contains("AUTO") && messages[2].contains("SELECT"));
     let journal = fixture.journal();
     let operations: Vec<_> = journal
         .iter()
@@ -107,13 +98,13 @@ fn announces_manual_switches_but_only_the_outages_of_automatic_ones() {
 
     fixture.stage.store(3, Relaxed);
     let before = fixture.snapshots();
-    fixture.wait(|| fixture.messages().len() >= 6);
+    fixture.wait(|| fixture.messages().len() >= 4);
     fixture.wait(|| fixture.snapshots() >= before + 3);
     let messages = fixture.messages();
-    assert_eq!(messages.len(), 6, "{messages:?}");
-    assert!(messages[5].contains("节点已切换"));
-    assert!(messages[5].contains("分组 · SELECT"));
-    assert!(messages[5].contains("新节点 · third · 评分 暂无评分 · 延迟 未测"));
+    assert_eq!(messages.len(), 4, "{messages:?}");
+    assert!(messages[3].contains("节点已切换"));
+    assert!(messages[3].contains("分组 · SELECT"));
+    assert!(messages[3].contains("新节点 · third · 评分 暂无评分 · 延迟 未测"));
     fixture.stop_bot();
     let requests = fixture.controller.requests();
     assert!(
