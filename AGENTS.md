@@ -6,6 +6,7 @@
 
 - `src/main.rs` 区分交互 TUI 与显式 CLI。路由器命令由 [Rust CLI](src/core/cli.rs) 和 `src/core/` 执行，并调用 Mihomo、ubus、nft 等系统工具。面板通过 `src/backend.rs` 启动同版本可执行文件，关键页面使用 `tui-api v1`，更多页使用 `src/commands.rs` 登记的 CLI 命令。
 - 发布包只包含 `wrt-proxy` 和 `SHA256SUMS`。保留现有 CLI、配置、状态文件、锁和回退行为。
+- 重构内部接口时，在同一个提交里迁完所有调用方并删掉旧接口，不留转发层或新旧并存的字段。CLI 命令、配置、状态文件和旧布局迁移是对外约定，按上一条保留兼容。
 - 旧名 `asus-proxy` 只留在这些地方：`scripts/install-release.sh` 描述旧布局的常量、安装器测试的旧布局夹具、按字节识别的 `src/core/setup/mihomo-lite.v1.init`，以及 `tests/core_cli.rs` 里两个旧标记夹具。其他新代码和文档都用 `wrt-proxy`。
 - 写操作和显示完整订阅 URL 需要确认。订阅地址和导入统计以单行 stdin 提交。表单仅显示掩码，错误和调试输出隐藏敏感内容。
 - `src/app.rs` 管理页面状态和操作确认。`src/terminal.rs` 处理按键、进程结果和终端恢复。`src/view.rs` 负责页面布局与绘制。页面和读取状态由 `App` 持有，后端请求完成后由事件循环提交结果。
