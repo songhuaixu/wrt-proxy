@@ -276,3 +276,99 @@ fn runtime_config_skips_the_entry_for_missing_or_broken_credentials() {
         assert!(config.get("sub-rules").is_none());
     }
 }
+
+/// The domains the generated policy sends to the built-in mainland servers.
+fn policy_domains(config: &Value) -> Vec<String> {
+    let servers = json!([
+        "https://223.5.5.5/dns-query",
+        "https://120.53.53.53/dns-query"
+    ]);
+    config["dns"]["nameserver-policy"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .filter(|(_, value)| **value == servers)
+        .flat_map(|(key, _)| key.split(','))
+        .map(String::from)
+        .collect()
+}
+
+#[test]
+fn runtime_config_resolves_popular_chinese_sites_through_mainland_dns() {
+    let source = json!({"listeners": [{}], "dns": {
+        "nameserver": ["https://192.0.2.1/dns-query#PROXY"],
+    }});
+    let fixture = Fixture::new(&serde_json::to_vec(&source).unwrap());
+    let (result, output) = execute_to_buffer(&["network-runtime", &fixture.input(), "192.168.1.1"]);
+    assert_eq!(result, Ok(()));
+    let config: Value = serde_json::from_slice(&output).unwrap();
+    let domains = policy_domains(&config);
+    for name in ["cn", "taobao.com", "jd.com", "douyin.com", "163.com"] {
+        assert!(domains.contains(&format!("+.{name}")), "{name}");
+    }
+    for name in ["google.com", "github.com", "com"] {
+        assert!(!domains.contains(&format!("+.{name}")), "{name}");
+    }
+    assert_eq!(config["dns"]["nameserver"], source["dns"]["nameserver"]);
+    // Mihomo refuses to start when a YAML key is longer than 1024 characters.
+    for key in config["dns"]["nameserver-policy"]
+        .as_object()
+        .unwrap()
+        .keys()
+    {
+        assert!(key.len() < 1024, "{}", key.len());
+    }
+}
+
+#[test]
+fn runtime_config_keeps_the_dns_policy_the_user_wrote() {
+    let custom = json!("192.0.2.99");
+    let source = json!({"listeners": [{}], "dns": {
+        "nameserver": ["https://192.0.2.1/dns-query#PROXY"],
+        "nameserver-policy": {
+            "+.taobao.com": custom,
+            "+.JD.com,.163.com,weibo.com": custom,
+            "*.zhihu.com": custom,
+            "+.net": custom,
+            "+.intranet.example.test": custom,
+        },
+    }});
+    let fixture = Fixture::new(&serde_json::to_vec(&source).unwrap());
+    let (result, output) = execute_to_buffer(&["network-runtime", &fixture.input(), "192.168.1.1"]);
+    assert_eq!(result, Ok(()));
+    let config: Value = serde_json::from_slice(&output).unwrap();
+    for (key, value) in source["dns"]["nameserver-policy"].as_object().unwrap() {
+        assert_eq!(&config["dns"]["nameserver-policy"][key], value, "{key}");
+    }
+    let domains = policy_domains(&config);
+    for name in [
+        "taobao.com",
+        "jd.com",
+        "163.com",
+        "weibo.com",
+        "zhihu.com",
+        "csdn.net",
+    ] {
+        assert!(!domains.contains(&format!("+.{name}")), "{name}");
+    }
+    assert!(domains.contains(&"+.douyin.com".into()));
+}
+
+#[test]
+fn runtime_config_leaves_dns_alone_when_it_cannot_add_the_policy() {
+    for dns in [
+        json!({"enable": true}),
+        json!({"nameserver": ["192.0.2.53"], "default-nameserver": ["192.0.2.53"]}),
+        json!({"nameserver": ["https://192.0.2.1/dns-query#PROXY"], "nameserver-policy": "broken"}),
+        json!({"nameserver": ["https://192.0.2.1/dns-query#PROXY"], "nameserver-policy": {"GeoSite:cn": "192.0.2.99"}}),
+        json!({"nameserver": ["https://192.0.2.1/dns-query#PROXY"], "nameserver-policy": {"rule-set:cn": "192.0.2.99"}}),
+    ] {
+        let source = json!({"listeners": [{}], "dns": dns});
+        let fixture = Fixture::new(&serde_json::to_vec(&source).unwrap());
+        let (result, output) =
+            execute_to_buffer(&["network-runtime", &fixture.input(), "192.168.1.1"]);
+        assert_eq!(result, Ok(()));
+        let config: Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(config["dns"], source["dns"]);
+    }
+}

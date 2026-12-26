@@ -10,7 +10,7 @@ This project is published to show the code. It comes with no promise of support.
 
 `wrt-proxy` manages Mihomo on the router and owns the firewall and DNS settings that a transparent proxy needs:
 
-- **Routing.** nftables TProxy sends the LAN's IPv4 TCP and UDP traffic to Mihomo. LAN addresses and mainland China IPv4 addresses go direct. Other public traffic goes through subscription nodes. The dnsmasq upstream points to Mihomo's DNS. While routing is on, IPv6 forwarding from LAN to WAN is blocked.
+- **Routing.** nftables TProxy sends the LAN's IPv4 TCP and UDP traffic to Mihomo. LAN addresses and mainland China IPv4 addresses go direct. Other public traffic goes through subscription nodes. The dnsmasq upstream points to Mihomo's DNS. 1,500 popular Chinese sites and top-level domains such as `.cn` resolve directly through the encrypted DNS of AliDNS and DNSPod, so they usually get mainland addresses and go direct. `nameserver-policy` in the config takes priority: domains it names, and their subdomains, are left out, and the whole list is left out when it uses `geosite:` or `rule-set:`. While routing is on, IPv6 forwarding from LAN to WAN is blocked.
 - **Subscriptions.** Manage several subscriptions. See traffic, expiry dates and how much subscription traffic each device used.
 - **Nodes.** Switch nodes and policy groups, test latency, and score nodes by their exit IP.
 - **Diagnostics.** Run network diagnostics. Look up which routing rule a domain or IP matched.

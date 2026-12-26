@@ -10,7 +10,7 @@
 
 `wrt-proxy` 在路由器上管理 Mihomo，并负责透明代理需要的防火墙和 DNS 设置：
 
-- **分流**。用 nftables 的 TProxy 把局域网的 IPv4 TCP 和 UDP 流量交给 Mihomo。局域网地址和国内 IPv4 地址直连，其他公网流量走订阅节点。dnsmasq 的上游改为 Mihomo 的 DNS。分流启用期间，LAN 到 WAN 的 IPv6 转发会被拦截。
+- **分流**。用 nftables 的 TProxy 把局域网的 IPv4 TCP 和 UDP 流量交给 Mihomo。局域网地址和国内 IPv4 地址直连，其他公网流量走订阅节点。dnsmasq 的上游改为 Mihomo 的 DNS。1500 个常用国内网站和 `.cn` 等顶级域名不经代理，用阿里和腾讯的加密 DNS 解析，通常得到国内地址并直连。配置里的 `nameserver-policy` 优先：写过的域名及其子域名不再加入，用了 `geosite:` 或 `rule-set:` 时整份名单都不加入。分流启用期间，LAN 到 WAN 的 IPv6 转发会被拦截。
 - **订阅**。管理多个订阅，查看流量、到期时间和每台设备用掉的订阅流量。
 - **节点**。切换节点和策略组，测速，按出口 IP 给节点评分。
 - **诊断**。网络诊断，以及查询一个域名或 IP 命中了哪条分流规则。
